@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+description = "ap_host::Host on a plain Linux/macOS machine: real sockets, mDNS, audio to aplay/stdout"
 
 [dependencies]
 ap-host = { path = "../ap-host" }
 mdns-sd = "0.13"
+if-addrs = "0.13"
+libc = "0.2"

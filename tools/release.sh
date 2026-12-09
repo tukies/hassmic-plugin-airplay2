@@ -1,9 +1,9 @@
 #!/bin/sh
 # The release's package, as .github/workflows/release.yml makes it once the build and the tests passed: the ARM
-# program built here (make, zig), packed and signed with your author key (plugcheck.py pack), checked again
-# (plugcheck.py show).  The workflow then attests it (actions/attest-build-provenance: GitHub's word that this run, of
+# program built here (make: cargo, the Rust .github/rust.txt pins in CI), packed and signed with your author key
+# (plugcheck.py pack), checked again (plugcheck.py show).  The workflow then attests it (actions/attest-build-provenance: GitHub's word that this run, of
 # this commit, built it) and publishes it as the release's asset <id>-<version>.hmp, which is what the plugin index
-# lists (README.md "Getting listed").  You can run it yourself, with a key of your own, to see a tag would release:
+# lists (README.md "Releases").  You can run it yourself, with a key of your own, to see a tag would release:
 #
 #   tools/release.sh TAG OWNER/REPOSITORY KEY DIST [PROGRAM_SHA256]
 #
@@ -12,8 +12,8 @@
 # names that repository), KEY your author key (its public half has to be keys/author.pub: an Echo takes updates only
 # from the key it pinned), DIST a folder for the package and its description.  PROGRAM_SHA256 (64 hex digits; required
 # in the release job, GITHUB_JOB=release): the program has to be that one (the build job's, which the tests ran: a build
-# that is not reproducible fails here, not on an Echo).  PLUGIN_CC as the Makefile takes it.  It prints the package's
-# path last.
+# that is not reproducible fails here, not on an Echo).  Cargo from PATH as the Makefile takes it.  It prints the
+# package's path last.
 set -eu
 [ $# -ge 4 ] || { echo "usage: tools/release.sh TAG OWNER/REPOSITORY KEY DIST [PROGRAM_SHA256]" >&2; exit 2; }
 tag=$1 repo=$2 key=$3 dist=$4 want=${5:-}
@@ -21,7 +21,9 @@ fail() { echo "::error::$*" >&2; exit 1; }
 # a SHA-256 given is one: 64 hex digits, lower case as sha256sum prints it.  An empty one is no "no check" (the
 # release workflow's, read from a file that was not there, came as "" once; a review of 6bca341)
 if [ $# -ge 5 ]; then
-    case $want in *[!0-9a-f]*) fail "PROGRAM_SHA256 '$want' is no SHA-256 (64 hex digits)" ;; esac
+    # (the digits spelled out: a range such as a-f follows the locale's collation in some shells, and macOS's sh let
+    # capitals through it)
+    case $want in *[!0123456789abcdef]*) fail "PROGRAM_SHA256 '$want' is no SHA-256 (64 hex digits)" ;; esac
     [ ${#want} = 64 ] || fail "PROGRAM_SHA256 '$want' is no SHA-256 (64 hex digits)"
 fi
 # the release job (GitHub's GITHUB_JOB) always holds its build to the build job's: there it is no option
@@ -29,7 +31,7 @@ fi
 field() { python3 -c 'import json, sys; print(json.load(open("manifest.json"))[sys.argv[1]])' "$1"; }
 id=$(field id)
 version=$(field version)
-# the template's placeholders are no plugin to release (README.md "Use this template")
+# a placeholder source or no committed key is no plugin to release (README.md "Releases")
 [ -f keys/author.pub ] || fail "no keys/author.pub: run make key and commit keys/author.pub (never secrets/)"
 [ "$(field source)" = "https://github.com/$repo" ] ||
     fail "manifest.json's source is $(field source), not this repository (https://github.com/$repo): the plugin index takes the package from its source's releases only"

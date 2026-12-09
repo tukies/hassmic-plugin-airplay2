@@ -2,11 +2,12 @@
 
 A hassmic plugin, written in Rust, that makes an Echo an AirPlay 2 receiver: listed in Apple's AirPlay picker,
 playing buffered (type 103, AAC-LC / ALAC) and realtime (type 96, ALAC) streams, synchronised to the sender's PTP
-clock so it plays in step with HomePods. The same core also runs as a plain Linux program (`standalone`) on a
+clock so it can play in step with other AirPlay 2 speakers (tested grouped with a Mac; HomePods not yet tested). The same core also runs as a plain Linux program (`standalone`) on a
 Raspberry Pi or any Linux box, so the protocol can be tested from a Mac before an Echo is involved.
 
-Licence: MIT. Nothing is copied from GPL code (nqptp is GPL-2.0-only: read it to understand behaviour, write our own).
-shairport-sync (MIT-style) and pair_ap (MIT) are the behaviour reference; reimplement in Rust, cite where useful.
+Licence: MIT. No GPL code is copied: nqptp (GPL-2.0-only) was read only to understand its behaviour.
+shairport-sync (MIT-style) and pair_ap (MIT) are the behaviour references; the Rust is a reimplementation, and the
+module docs cite them where useful.
 
 ## Constraints (hassmic's sandbox)
 
@@ -21,21 +22,23 @@ shairport-sync (MIT-style) and pair_ap (MIT) are the behaviour reference; reimpl
 - One control-socket loop (`hassmic/client.rs`) calls the core's event methods; requests to hassmic go through
   the `Host` trait.
 
-## Layout (`rust/`)
+## Layout as planned (`rust/`)
 
-| File | Owner | What |
-|---|---|---|
-| `src/lib.rs` | skeleton | module list |
-| `src/host.rs` | skeleton (binding) | `Host` trait, `HostError`, `MusicState`, `MusicCmd`, `UdpSock` |
-| `src/hassmic/client.rs`, `sys.rs` | A | template client + net.listen, net.announce, net.ptp, net.udp, audio.volume, NET, fd watching |
-| `src/hosts/hassmic.rs`, `src/main.rs`, `manifest.json` | A | `Host` over the client; the plugin's `main` |
-| `src/crypto/{tlv8,srp,pairing,channel}.rs` | B | HAP pairing (transient + normal setup, verify), HKDF, encrypted RTSP channel |
-| `src/rtsp.rs`, `src/info.rs` | C | RTSP parse/serialise; device identity, features, TXT records, `/info` plist |
-| `src/ptp.rs` | D | PTP follower (master clock offset), pure logic |
-| `src/audio/{rtp,decoder,player}.rs` | E | RTP + decrypt, AAC/ALAC decode (symphonia), buffer + sync + output scheduler |
-| `src/hosts/standalone.rs`, `src/bin/standalone.rs` | F | `Host` on real Linux sockets, mDNS (mdns-sd), audio to `aplay`/stdout |
-| `src/receiver.rs`, `src/session.rs` | G | the AirPlay engine: connections, RTSP handlers, SETUP, streams, glue |
-| `tests/sender.rs` (+ helpers) | H | a fake Apple sender: pairs, SETUPs, sends encrypted AAC, a fake PTP master; asserts PCM out |
+The plan the code was written to. It became a workspace of crates: see "As built" below for where each part lives.
+
+| File | What |
+|---|---|
+| `src/lib.rs` | module list |
+| `src/host.rs` | `Host` trait, `HostError`, `MusicState`, `MusicCmd`, `UdpSock` |
+| `src/hassmic/client.rs`, `sys.rs` | template client + net.listen, net.announce, net.ptp, net.udp, audio.volume, NET, fd watching |
+| `src/hosts/hassmic.rs`, `src/main.rs`, `manifest.json` | `Host` over the client; the plugin's `main` |
+| `src/crypto/{tlv8,srp,pairing,channel}.rs` | HAP pairing (transient + normal setup, verify), HKDF, encrypted RTSP channel |
+| `src/rtsp.rs`, `src/info.rs` | RTSP parse/serialise; device identity, features, TXT records, `/info` plist |
+| `src/ptp.rs` | PTP follower (master clock offset), pure logic |
+| `src/audio/{rtp,decoder,player}.rs` | RTP + decrypt, AAC/ALAC decode (symphonia), buffer + sync + output scheduler |
+| `src/hosts/standalone.rs`, `src/bin/standalone.rs` | `Host` on real Linux sockets, mDNS (mdns-sd), audio to `aplay`/stdout |
+| `src/receiver.rs`, `src/session.rs` | the AirPlay engine: connections, RTSP handlers, SETUP, streams, glue |
+| `tests/sender.rs` (+ helpers) | a fake Apple sender: pairs, SETUPs, sends encrypted AAC, a fake PTP master; asserts PCM out |
 
 ## The `Host` trait (binding; see `src/host.rs`)
 
@@ -47,6 +50,7 @@ non-blocking. `watch(fd)` makes the loop call `Receiver::readable(fd)` when it h
 ```rust
 pub struct Config { pub name: String, pub volume_mode: VolumeMode, pub latency_offset_ms: i32,
                     pub rtsp_entry: u8, pub event_entry: u8, pub data_entry: u8,
+                    pub rc_entry: Option<u8>,   // added: remote-control-only sessions' port (see "As built")
                     pub rt_data_udp: u8, pub rt_control_udp: u8 }
 pub enum VolumeMode { Device, Software, Ignore }
 impl Receiver {
@@ -68,7 +72,7 @@ impl Receiver {
 
 ## Module interfaces (binding signatures; internals free)
 
-### B: `crypto`
+### `crypto` (now `ap-hap`)
 ```rust
 // tlv8.rs
 pub fn decode(b: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Tlv8Error>;   // joins fragmented items
@@ -93,7 +97,7 @@ pub struct SecureChannel; impl SecureChannel {
     pub fn encrypt(&mut self, plain: &[u8]) -> Vec<u8>; }
 ```
 
-### C: `rtsp`, `info`
+### `rtsp`, `info` (now `ap-proto`)
 ```rust
 pub struct Request { pub method: String, pub path: String, pub protocol: String, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 impl Request { pub fn header(&self, name: &str) -> Option<&str>; /* case-insensitive */ pub fn cseq(&self) -> Option<&str>; }
@@ -112,7 +116,7 @@ pub fn raop_instance_name(d: &DeviceInfo) -> String;                 // "AABBCCD
 pub fn info_plist(d: &DeviceInfo) -> Vec<u8>;                        // binary plist for GET /info
 ```
 
-### D: `ptp`
+### `ptp` (now `ap-ptp`)
 ```rust
 pub struct Outgoing { pub from_port: u16, pub to: Ipv4Addr, pub port: u16, pub data: Vec<u8> }
 pub struct PtpClock;  impl PtpClock {
@@ -126,7 +130,7 @@ pub struct PtpClock;  impl PtpClock {
 ```
 Outgoing sends are rate-limited by hassmic to 20/s: never exceed ~10/s.
 
-### E: `audio`
+### `audio` (now `ap-audio`)
 ```rust
 // rtp.rs
 pub struct RtpHeader { pub seq: u16, pub timestamp: u32, pub ssrc: u32, pub payload_type: u8, pub marker: bool }
@@ -158,7 +162,7 @@ frame written plays at `at + (written - frames) / rate` (MUSIC_POS); the differe
 dropping single frames (drift), or silence/skip for large errors (start, after a flush). Before the first MUSIC_POS
 the queued estimate is `queued_us`.
 
-### F: `standalone`
+### `standalone` (now `ap-standalone`)
 `StandaloneHost` implements `Host` on Linux: `listen` binds real TCP ports (entry 0 = `--port`, default 7000; others
 ephemeral), `ptp_open` binds UDP 319/320 (needs root or `CAP_NET_BIND_SERVICE`), `announce` via the `mdns-sd`
 crate on the chosen interface, `music_open` spawns `aplay -q -t raw -f S16_LE -r R -c C` (or `--out stdout|null`)
@@ -167,7 +171,7 @@ Its own poll loop drives `Receiver` exactly as hassmic's client does.
 
 ## Manifest (capabilities)
 
-`net.listen` 3 (RTSP, event, buffered data), `net.udp` 2 (realtime data, realtime control), `net.announce`
+`net.listen` 4 (RTSP, event, buffered data, remote-control sessions), `net.udp` 2 (realtime data, realtime control), `net.announce`
 `[_airplay._tcp on listen 0, _raop._tcp on listen 0]`, `net.ptp`, `audio.music`, `audio.volume`, `storage` 16.
 Settings: `name` (text, empty = the Echo's name), `volume` (select: Echo volume / Software / Ignore), `latency`
 (int ms, -500..500, default 0).
@@ -175,4 +179,109 @@ Settings: `name` (text, empty = the Echo's name), `volume` (select: Echo volume 
 ## Open questions the Pi test answers
 
 1. Does a Mac/iPhone follow the SRV port for AirPlay 2, or insist on 7000? (`standalone --port 28940`.)
+   **Answered:** it follows the SRV port; an iPhone played on 28940.
 2. Does a pure-listening PTP follower (no Delay_Req) stay in sync with HomePods within a few ms?
+   **Open:** grouping with a Mac works (the receiver follows the Mac's clock); no HomePod has been tested.
+
+## As built (2026-12)
+
+The layout above became a workspace of crates (`rust/crates/*`), with the same interfaces:
+
+| Design | Crate |
+|---|---|
+| `src/host.rs` | `ap-host` |
+| `src/hassmic/*`, `src/hosts/hassmic.rs` | `ap-hassmic` (`src/main.rs` is the plugin) |
+| `src/crypto/*` | `ap-hap` |
+| `src/rtsp.rs`, `src/info.rs` | `ap-proto` (`rtsp`, `info`, `plist_util`) |
+| `src/ptp.rs` | `ap-ptp` |
+| `src/audio/*` | `ap-audio` |
+| `src/hosts/standalone.rs` | `ap-standalone` (`src/bin/standalone.rs` is the program) |
+| `src/receiver.rs`, `src/session.rs` | `ap-receiver` (`receiver`, `session`, `stream`, `volume`) |
+| `tests/sender.rs` | `ap-testsender`; the end-to-end test is `ap-receiver/tests/e2e.rs` |
+
+Additions to the binding interfaces, each in its crate's docs: `PairOutcome::{Paired, AuthFailed}`,
+`SecureChannel::events/data_stream` (the event connection's keys); `DeviceInfo`'s extra fields (build it with
+`DeviceInfo::new`); `AudioFormat::bit_depth`, `Player::forget_position` (the output stalled while paused);
+`PtpClock::master_to_local_for` (an anchor on a previous grandmaster's timeline); the hassmic client's
+`Plugin::started` and `wakeup` (`Receiver::start` runs after READY; `next_wakeup_us` is honoured); the standalone
+host's `Event::Wakeup`. `Config` and the `Receiver` methods are as above, plus read-only helpers (`device_id`,
+`rtsp_port`, `session_active`) and `remote_command`.
+
+How the engine answers each request, and where it differs from shairport-sync, is in `ap-receiver`'s module docs:
+encryption after pair-verify as HAP has it, MediaRemote commands on the event connection for the Echo's
+pause/next/previous (airplay-esp32's finding), and a bounded decoded buffer with TCP back-pressure instead of
+shairport-sync's 8 MB raw buffer.
+
+Revisions after review (2026-12):
+
+- **Ports.** shairport-sync binds ports for each session; hassmic gives a plugin at most four `net.listen` entries.
+  PTP sessions share entry 1 for their event connection; remote-control-only sessions (a Mac or iPhone opens one
+  beside its PTP session) get entry 3 (`Config::rc_entry`) for theirs, and for the data connection of a type-130
+  stream SETUP that has a `seed` (`dataPort`, given once a session, as rtsp.c:3006-3063; the connection is held
+  open and never read, as shairport-sync holds its). An event connection goes to the oldest session of its address
+  still waiting on that port (3 s); one session has one, and the principal's is never the one evicted.
+- **The output (hassmic's music stream).** Opened at the stream SETUP, PLAYING, silence until the anchor. A next
+  stream of the same rate and channels goes on in the open output (MUSIC_POS frames offset by what was written
+  before); after a TEARDOWN of the streams while it plays the output stays open 5 s writing silence for that. Rate 0,
+  an immediate FLUSHBUFFERED (a seek: hassmic then drops what is queued, as shairport-sync flushes its backend) and
+  hassmic's PAUSE say PAUSED. hassmic drops what it reads while the stream is not PLAYING and MUSIC_POS does not
+  count it, so playing again opens the output anew (MUSIC_CLOSE, MUSIC_OPEN: both sides count from 0; BUSY while
+  hassmic ends the stream before is retried in 150 ms). The sender's play (rate 0 to 1, a new stream) lifts
+  hassmic's pause. When another source takes the speaker (EPIPE) the receiver says PAUSED, asks the sender to pause
+  and does not take it back until the sender or hassmic plays again. The standalone host now drops what is written
+  while not PLAYING, as hassmic does.
+- **Timing.** MUSIC_POS is a noisy observation (hassmic's Android boards: +-8 ms): the player fits a least-squares
+  line over the last 60 s of positions and takes a step only when two positions 25 ms off agree, or, once the noise
+  is known, three in a row past 4 sigma (at least 3 ms); the stream's log line gives the positions' jitter.
+  SETRATEANCHORTIME's 64-bit fields are read bit for bit (`plist_util::dict_get_u64_bits`). The anchor moves to a
+  new grandmaster's timeline while both lines are known (`receiver::rebase_anchor_clock`); a timeline followed
+  before is never mapped through another grandmaster's line. The late-packet check uses the player's anchor, which
+  is rebased as it plays.
+- **Volume.** A volume set on the Echo (VOLUME that is not our own set coming back) stands until the sender sets a
+  new one; switching the setting to "Echo volume" applies the sender's volume only while a sender plays and set one.
+- **Bounds.** Binary plists are refused if they would grow past 2 MiB once parsed (shared objects are copied for
+  each reference). RTSP connections hold at most 64 KiB before they are encrypted, 256 KiB of replies (past 64 KiB
+  of replies the connection is not read: back-pressure), and all of them together at most 6 MiB (past it the one
+  holding the most goes, never the principal). Log lines are held to 30 a minute (a count of the rest is logged).
+  A stand-in identity made without randomness is never stored.
+
+Changes after the first iPhone test (2026-12-09: a real iPhone played to the standalone receiver on a Raspberry Pi 5;
+MUSIC_STATE only ever said "AirPlay" by the sender's name):
+
+- **What plays (feature bit 50).** `ap_proto::info::FEATURES` is now shairport-sync 5.6.3's with metadata, its
+  default build: 0x0005C340401C4A00 ("0x401C4A00,0x5C340", fex "AEocQEDDBQA"), and `_raop._tcp` carries `md=0,1,2`
+  as that build's does (shairport.c:2016-2041, bonjour_strings.c:104-109). Without a metadata bit a sender sends no
+  track information at all. With bit 50 it sends it as binary plists in `POST /command` on its RTSP connection
+  (`updateMRNowPlayingInfo`, params.type "npi-text"; "replace" starts over, any other policy merges). The receiver
+  reads them in place (`ap_proto::bplist`: the cover art they always carry is never copied), keeps what each
+  connection said (it may come before the stream SETUP), and shows the principal's title and artist in
+  MUSIC_STATE (an update on another connection from the principal's address, such as the sender's remote-control
+  connection, goes into the principal's store too, as shairport-sync keeps one store for all, and that connection
+  then holds the principal's merged store; another sender's never shows) (the album is kept but hassmic's
+  MUSIC_STATE has no field for it). A connection that becomes the principal starts with the newest store of its
+  sender's connections; when a session ends, its sender's stores are forgotten, so a later session (on a
+  remote-control connection that outlived the first) never starts with the earlier session's track. An update naming another track
+  (`UniqueIdentifier`) starts over too, so a new track never shows the old title. Every `/command` is 200, whatever
+  its type or body, as shairport-sync answers it; DMAP `SET_PARAMETER` (AirPlay 1's way) is read the same way.
+  hassmic's client keeps MUSIC_STATE to five a second (the latest only); the receiver sends it only on change.
+- **Bodies too large to keep.** A request whose body is over 1 MiB (cover art can be) is no longer a 400 that ends
+  the connection (and with the principal's, the playback): on an encrypted connection its head is read and its
+  body skipped as it comes (up to 64 MiB; past that, 400), then POST and SET_PARAMETER are answered 200 (as
+  shairport-sync answers them whatever the body) and anything else 413; the connection goes on, answers in order.
+  Its now-playing info is then not shown (logged once a time); for a `POST /command` what that connection said
+  before is dropped as an empty "replace" drops it, so MUSIC_STATE falls back to "AirPlay" and the sender's name
+  rather than keep the previous track's title for the new one.
+- **Trace.** `Host::tracing()` and `Host::trace(line)` (default: off, nothing; hassmic keeps the default): one line
+  per RTSP request and its answer (connection, encrypted or not, principal, method, path, Content-Type, length, the
+  body's plist key names and `type`, the now-playing keys and the cover art's size, the volume as read), connections
+  opened and closed, and the event connection's traffic. Never a key, a pairing or FairPlay body, a header but
+  Content-Type, a metadata value or a reply body. The trace is not held to the receiver's log budget (the wrapper
+  passes it through); the standalone host takes it with `-v` and keeps it to 300 lines a second (the count of
+  the rest is said with the next line let through). No `Config` field changed.
+- **Volume.** A `volume:` that does not read as a finite number leaves the volume as it was (shairport-sync's atof
+  makes it 0 dB, full volume); it is still answered 200.
+- **The standalone's file output** is emptied at each MUSIC_OPEN: it holds the stream opened last (after a pause the
+  receiver opens the output anew, so what played before the pause is not in it). MUSIC_POS counts what waits in the
+  music socket by peeking at it (MSG_PEEK) rather than with FIONREAD: on the Pi, `queued_us` came out longer than
+  all that was written less what was heard, an overcount of the socket's bytes (likely a partly read buffer counted
+  whole).

@@ -14,10 +14,12 @@ publish = false
 [dependencies]
 ap-host = { path = "crates/ap-host" }
 ap-receiver = { path = "crates/ap-receiver" }
+# the `standalone` program's host (Linux and macOS); the `plugin` program does not use it, so none of it is linked in
+ap-standalone = { path = "crates/ap-standalone" }
 
+# hassmic's client: the `plugin` program, on Linux (an Echo) only
 [target.'cfg(target_os = "linux")'.dependencies]
 ap-hassmic = { path = "crates/ap-hassmic" }
-ap-standalone = { path = "crates/ap-standalone" }
 
 [[bin]]
 name = "plugin"

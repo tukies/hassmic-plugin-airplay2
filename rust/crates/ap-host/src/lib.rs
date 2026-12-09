@@ -57,6 +57,17 @@ pub trait Host {
     fn now_us(&self) -> u64;
     /// one line into the host's log (hassmic keeps 50 a minute: log changes of state, not events)
     fn log(&mut self, line: &str);
+    /// Whether the host takes the receiver's per-request trace ([`Host::trace`]): the receiver formats nothing when
+    /// it does not. Default: no (hassmic keeps 50 log lines a minute; the standalone host says yes with `-v`).
+    fn tracing(&self) -> bool {
+        false
+    }
+    /// One trace line: an RTSP request and its answer, a connection opened or closed. Never held to the
+    /// receiver's log budget: a host that says [`Host::tracing`] limits them itself. It never carries a key, a
+    /// pairing body or a metadata value (only names, lengths and the volume).
+    fn trace(&mut self, line: &str) {
+        let _ = line;
+    }
 
     /// listen on the TCP port of net.listen's ENTRY; connections arrive as `Receiver::accepted`
     fn listen(&mut self, entry: u8) -> HostResult<u16>;

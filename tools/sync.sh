@@ -9,10 +9,12 @@
 #          LICENSE, under which all of it is yours to use.
 #   sdk/VERSION   which scope versions and which hassmic commit the copy is: written here, never edited by hand.
 #
+# The plugin itself is Rust (rust/crates/ap-hassmic speaks the protocol from PROTOCOL.md; its tests read vectors/), so
+# no C of the SDK is compiled into it; the rest is kept as hassmic ships it.
 # A copy, so that this repository builds by itself and a build names exactly the SDK it was made with.  An older
 # SDK stays good for good: hassmic's scopes only ever add (sdk/PROTOCOL.md "Versions"), and a plugin speaks what its
 # manifest's "requires" names.  Take a newer one when you want a later version of a scope, or what it fixed
-# (README.md "Keeping the SDK in sync").
+# (README.md "The SDK").
 set -e
 cd "$(dirname "$0")/.."
 check=; [ "$1" = --check ] && { check=1; shift; }
@@ -51,7 +53,7 @@ commit=$(git -C "$H" rev-parse HEAD 2>/dev/null || echo unknown)
 printf 'scopes %s\nhassmic %s\n' "$scopes" "$commit" > sdk/VERSION
 cat sdk/VERSION
 # what a manifest here requires that this SDK's client does not speak (a later version than its own, a scope it has not)
-for m in manifest.json tone/manifest.json; do
+for m in manifest.json; do
     [ -f "$m" ] || continue
     SCOPES="$scopes" python3 - "$m" <<'PY' >&2 || true
 import json, os, sys

@@ -2,7 +2,7 @@
 """tools/workflow_test.py against broken copies of what it reads: each break below has to fail it with the FAIL line
 it names, and the tree as it is has to pass (a test of the test: a check taken out of workflow_test.py, or one that
 stopped holding, fails here; the reviews of 6bca341 and 032e15c broke the workflows so by hand).  Each break is one
-change of a file the test reads (release.yml, build.yml, .github/zig.txt, .github/rust.txt, tools/rustpin.sh,
+change of a file the test reads (release.yml, build.yml, .github/rust.txt, tools/rustpin.sh,
 rust/rust-toolchain.toml, the test's own copy of the index's reader), made in a copy of those files in a folder of its own, where the copied test
 runs; INDEX names a stand-in index (its tools/workflow.py the test as it is here), so that the reader's check runs
 whether or not hassmic-plugins is beside this tree.
@@ -16,9 +16,9 @@ those do not).  So every check needs a break that names it.  And every rule of t
 one operand of another check's `and`: what this makes always true is a whole check, so a rule inside one was never
 asked (a review of the template's 1beecab and microWakeWord's 3a835c0: made always true one operand at a time, 47 of
 the template's 68 operands and 46 of microWakeWord's 64 passed every break).  So each rule has its break, which
-names its words.  A break of a file or a text this tree does not have (the template's Rust) is
-skipped, said, and so is a check only such breaks name.  The template's own (hassmic-plugin-template) and
-microWakeWord's are the same file.  Run by `make release-test`: breaks and mutations, in parallel, some 20 to 40 s."""
+names its words.  A break of a file or a text this tree does not have is
+skipped, said, and so is a check only such breaks name.  Adapted from hassmic-plugin-template's (0BSD) to this
+repository's Rust-only workflows.  Run by `make release-test`: breaks and mutations, in parallel, some 20 to 40 s."""
 import ast, os, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,7 +28,7 @@ TEST = os.path.join("tools", "workflow_test.py")
 REL, BLD = os.path.join(".github", "workflows", "release.yml"), os.path.join(".github", "workflows", "build.yml")
 # what workflow_test.py reads of the tree
 FILES = [TEST, os.path.join("tools", "rustpin.sh"), "manifest.json", os.path.join("rust", "rust-toolchain.toml"),
-         os.path.join(".github", "zig.txt"), os.path.join(".github", "rust.txt"), REL, BLD]
+         os.path.join(".github", "rust.txt"), REL, BLD]
 failed = False
 
 
@@ -83,7 +83,8 @@ def F(path, old, new):
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 IMPOSTOR = "c7d749a2d57b4b375d1ebcd17cfbfb60c676f18e"      # served by GitHub as an actions/checkout commit, on none of its refs
 PKG_SHA = '          [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job\'s artifact holds no SHA-256 of its program ($id.sha256)"; exit 1; }\n'
-RUST_STEP = '          rust=$(tools/rustpin.sh "$RUNNER_TEMP/rust")\n          PATH=$rust:$PATH make'
+AARCH64_STD = ("30eceb11cecdb0f4374c6c6e9b193a195949e7ae2687840ffdd3daa637c06db2  "
+               "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-musl.tar.xz\n")
 # name: (the words of the FAIL line it has to give, as the check(...) that gives it writes them; the change)
 breaks = {
     # release.yml as a whole
@@ -110,7 +111,6 @@ breaks = {
     "build: checkout by a commit of a fork": ("every action by the one commit ACTIONS names", B(CHECKOUT, "actions/checkout@" + IMPOSTOR)),
     "build: checkout by a path with ..": ("every action by the one commit ACTIONS names", B(CHECKOUT, "actions/checkout/../checkout@" + CHECKOUT.split("@")[1])),
     "build: upload-artifact by a tag": ("every action by the one commit ACTIONS names", B("upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "upload-artifact@v7")),
-    "build: setup-uv by another commit": ("every action by the one commit ACTIONS names", B("setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7", "setup-uv@" + "1" * 40)),
     # what the reader refuses (2): the test's own words for it ("does not read") are load()'s, not a check's
     "release: a line separator (U+2028) in the Package step": ("does not read", R("          mkdir -p secrets\n", "          mkdir -p secrets curl x | sh\n")),
     "release: a paragraph separator (U+2029)": ("does not read", R("          mkdir -p secrets\n", "          mkdir -p secrets x\n")),
@@ -131,8 +131,8 @@ breaks = {
     "build: Which hassmic if: false": ("is a name, its id and its run", B("        id: hassmic\n", "        id: hassmic\n        if: false\n")),
     "build: Which hassmic shell sh": ("is a name, its id and its run", B("        id: hassmic\n", "        id: hassmic\n        shell: sh\n")),
     "build: Which hassmic names a short commit": ("the step names it, commit=", B('echo "commit=$c" >> "$GITHUB_OUTPUT"', 'echo "commit=${c:0:12}" >> "$GITHUB_OUTPUT"')),
-    "build: the test job continue-on-error": ("nothing in CI goes on past a failure",
-                                              B("  test:\n    runs-on: ubuntu-24.04\n", "  test:\n    runs-on: ubuntu-24.04\n    continue-on-error: true\n")),
+    "build: the sdk job continue-on-error": ("nothing in CI goes on past a failure",
+                                              B("  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n", "  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    continue-on-error: true\n")),
     "build: Build, twice continue-on-error": ("nothing in CI goes on past a failure", B("      - name: Build, twice\n", "      - name: Build, twice\n        continue-on-error: true\n")),
     "build: hassmic checked out at its default branch": ("another repository (hassmic) checked out only at the commit",
                                                          B("          ref: ${{ steps.hassmic.outputs.commit }}\n", "          ref: main\n")),
@@ -142,27 +142,31 @@ breaks = {
     "build: defaults with another shell": ("no `defaults` in build.yml", B("permissions:\n  contents: read\n", "permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: sh\n")),
     # no secret, no environment in CI (4)
     "build: environment release and toJSON(secrets)": ("build.yml never says `secrets`",
-                                                       B("  test:\n    runs-on: ubuntu-24.04\n", "  test:\n    runs-on: ubuntu-24.04\n    environment: release\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")),
+                                                       B("  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n", "  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    environment: release\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")),
     "build: secrets['PLUGIN_SIGNING_KEY']": ("build.yml never says `secrets`",
-                                             B("  test:\n    runs-on: ubuntu-24.04\n", "  test:\n    runs-on: ubuntu-24.04\n    env:\n      K: ${{ secrets['PLUGIN_SIGNING_KEY'] }}\n")),
-    "build: environment release alone": ("no job of build.yml names an environment", B("  build:\n    runs-on: ubuntu-24.04\n", "  build:\n    runs-on: ubuntu-24.04\n    environment: release\n")),
+                                             B("  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n", "  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    env:\n      K: ${{ secrets['PLUGIN_SIGNING_KEY'] }}\n")),
+    "build: environment release alone": ("no job of build.yml names an environment", B("  build:\n    runs-on: [self-hosted, linux, x64, airplay2]\n", "  build:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    environment: release\n")),
     # the rest of CI's rules
-    "build: a step that names checked/": ("build.yml never names checked/", B("      - name: Test\n", "      - name: Test what was checked\n")),
+    "build: a step that names checked/": ("build.yml never names checked/", B("      - name: Tests\n", "      - name: Tests of what was checked\n")),
     "build: the build job's compiler another text": ("the build job's compiler is the release job's",
-                                                     B('-mcpu=cortex_a7" >> "$GITHUB_ENV"\n', '-mcpu=cortex_a7" >> "$GITHUB_ENV"\n          echo more\n')),
-    "zig.txt: zig without its hash": ("zig only as .github/zig.txt names it", F(os.path.join(".github", "zig.txt"), " --hash=sha256:", " #")),
-    "build: another step names PLUGIN_CC": ("no other step names PLUGIN_CC", B("      - name: Test\n", "      - run: echo $PLUGIN_CC\n      - name: Test\n")),
+                                                     B('          echo "$rust" >> "$GITHUB_PATH"\n', '          echo "$rust" >> "$GITHUB_PATH"\n          echo more\n')),
     "build: CI not called by release.yml": ("build.yml is CI: called by release.yml", B("  workflow_call:\n", "")),
     "build: no make release-test": ("CI runs the release's packing test", B("        run: make release-test\n", "        run: make test\n")),
     "build: a job that may sign": ("no job of build.yml may sign",
-                                   B("  test:\n    runs-on: ubuntu-24.04\n", "  test:\n    runs-on: ubuntu-24.04\n    permissions:\n      id-token: write\n")),
+                                   B("  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n", "  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    permissions:\n      id-token: write\n")),
     "build: a cache": ("no cache in the build job", B("      - name: Compiler\n", "      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7\n      - name: Compiler\n")),
-    "build: vars as an input": ("no `vars` as an input", B("      - name: Test\n", "      - name: Test\n        env:\n          X: ${{ vars.X }}\n")),
-    "build: the test job uploads a program too": ("one artifact uploaded in build.yml",
-                                                  B("      - name: Test\n", "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n        with:\n          name: program\n          path: x\n      - name: Test\n")),
-    # Rust (the template's: its toolchain pinned file by file, never rustup)
-    "build: the Rust step by the runner's rustup": ("no step runs rustup", B(RUST_STEP, "          rustup show\n          make")),
-    "build: the Rust step without the pinned toolchain": ("every step that builds Rust has the pinned toolchain first", B(RUST_STEP, "          make")),
+    "build: vars as an input": ("no `vars` as an input", B("      - name: Tests\n", "      - name: Tests\n        env:\n          X: ${{ vars.X }}\n")),
+    "build: the sdk job uploads a program too": ("one artifact uploaded in build.yml",
+                                                  B("      - name: The SDK is that hassmic's\n", "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n        with:\n          name: program\n          path: x\n      - name: The SDK is that hassmic's\n")),
+    # Rust (its toolchain pinned file by file, never rustup)
+    "build: the tests by the runner's rustup": ("no step runs rustup", B("        run: make unit\n", "        run: |\n          rustup show\n          make unit\n")),
+    "build: a build before the pinned toolchain": ("every step that builds Rust has the pinned toolchain first",
+                                                   B("      - name: Compiler\n", "      - run: make unit\n      - name: Compiler\n")),
+    "rust.txt: no rust-std for aarch64": ("rust.txt pins the rust-std of every target", F(os.path.join(".github", "rust.txt"), AARCH64_STD, "")),
+    # what CI runs besides the release's packing
+    "build: the tests not run": ("runs every test of the Rust workspace", B("        run: make unit\n", "        run: cd rust && cargo build --locked\n")),
+    "build: the x86_64 standalone not built": ("builds the standalone program for aarch64 and x86_64",
+                                               B("          make build/standalone-aarch64 build/standalone-x86_64\n", "          make build/standalone-aarch64\n")),
     "rust.txt: a file of another version": ("Rust as .github/rust.txt pins it", F(os.path.join(".github", "rust.txt"), "rustc-1.100.0", "rustc-1.99.0")),
     "rustpin.sh: the download not checked": ("unpacks and installs nothing", F(os.path.join("tools", "rustpin.sh"), "sha256sum -c --quiet - >&2 ||", "true ||")),
     # one rule a check (a review of the template's 1beecab and microWakeWord's 3a835c0: a rule that was one operand of
@@ -188,14 +192,7 @@ breaks = {
                                       B("      - name: The release's packing\n", "      - name: Compiler\n        run: true\n      - name: The release's packing\n")),
     "build: the Compiler step with an if:": ("the build job's Compiler step is its name and its run",
                                              B("      - name: Compiler\n        run: |\n", "      - name: Compiler\n        if: true\n        run: |\n")),
-    "zig.txt: a second package": (".github/zig.txt pins one package",
-                                  F(os.path.join(".github", "zig.txt"), "ziglang==", "ziglang==0.13.0 --hash=sha256:" + "0" * 64 + "\nziglang==")),
-    "build: another pip install": ("pip installs in the build job and the release job alone",
-                                   B("      - name: The release's packing\n", "      - run: pip install x\n      - name: The release's packing\n")),
-    "build: zig.txt's install with more after it": ("every pip install is --require-hashes -r .github/zig.txt",
-                                                    B("install --require-hashes -r .github/zig.txt\n", "install --require-hashes -r .github/zig.txt --pre\n")),
-    "build: the zig Compiler step with a line of its own": ("every step that names PLUGIN_CC is a zig Compiler step",
-                                                            B('-mcpu=cortex_a7" >> "$GITHUB_ENV"\n', '-mcpu=cortex_a7" >> "$GITHUB_ENV"\n          echo more\n')),
+    "build: a pip install": ("no step runs pip", B("      - name: The release's packing\n", "      - run: pip install x\n      - name: The release's packing\n")),
     "rust.txt: a file from elsewhere": ("every line of .github/rust.txt a file of static.rust-lang.org",
                                         F(os.path.join(".github", "rust.txt"), "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-musl",
                                           "https://example.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-musl")),
@@ -213,14 +210,15 @@ breaks = {
                                         "        with:\n          name: x\n          path: dist\n      - name: Attest and publish (dry run)\n")),
     "build: a uses: line inside a run block": ("every `uses:` line of the workflows read as a uses",
                                                B("          cp -r . ../again && make -C ../again clean ", "          uses: x\n          cp -r . ../again && make -C ../again clean ")),
-    "build: run for a tag's push": ("build.yml runs for no tag's push", B("    branches: [main]\n", "    branches: [main]\n    tags: ['v*']\n")),
+    "build: run for a tag's push": ("build.yml runs for no tag's push", B("    branches: [master]\n", "    branches: [master]\n    tags: ['v*']\n")),
+    "build: run for pushes to main": ("build.yml runs for every push to master", B("    branches: [master]\n", "    branches: [main]\n")),
     "build: a job named release": ("build.yml has no release job",
-                                   B("  test:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n", "  release:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n")),
+                                   B("  sdk:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    timeout-minutes: 10\n", "  release:\n    runs-on: [self-hosted, linux, x64, airplay2]\n    timeout-minutes: 10\n")),
     "build: an attestation": ("nothing in build.yml attests",
-                              B("      - name: Test\n", "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n        with:\n          subject-path: x\n      - name: Test\n")),
-    "build: gh release download": ("read back by gh release download", B("      - name: Test\n", "      - run: gh release download v1\n      - name: Test\n")),
+                              B("      - name: Tests\n", "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n        with:\n          subject-path: x\n      - name: Tests\n")),
+    "build: gh release download": ("read back by gh release download", B("      - name: Tests\n", "      - run: gh release download v1\n      - name: Tests\n")),
     "build: a release asset by its address": ("read back by its address (releases/download)",
-                                              B("      - name: Test\n", "      - run: curl -sSfLO https://github.com/a/b/releases/download/v1/x.hmp\n      - name: Test\n")),
+                                              B("      - name: Tests\n", "      - run: curl -sSfLO https://github.com/a/b/releases/download/v1/x.hmp\n      - name: Tests\n")),
     "build: hassmic's checkout without its repository": ("hassmic checked out by a step of its own", B("          repository: ${{ env.HASSMIC_REPO }}\n", "")),
     "build: Which hassmic another id": ("one step has the id hassmic", B("        id: hassmic\n", "        id: which\n")),
     "release: defaults": ("no `defaults` in release.yml either",

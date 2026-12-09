@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 plist = "1"
+md-5 = "0.10"

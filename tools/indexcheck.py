@@ -18,7 +18,7 @@ index builds nothing: it lists the asset your release workflow (.github/workflow
 v<version>, attested and published, and only where the entry names its bytes (the manifest's digest, your signature,
 the LICENSE's SHA-256, the capabilities).  So the entry is to be taken from that asset (RELEASED): the package `make`
 built here is a preview, and its digests are the release's only where this build is that one byte for byte (the
-same commit, zig 0.13.0); said.  The commit is the tag's where the tag is here, else HEAD, said; outside a git
+same commit, the Rust .github/rust.txt pins, on the same kind of host); said.  The commit is the tag's where the tag is here, else HEAD, said; outside a git
 checkout a stand-in, said."""
 import hashlib, json, os, subprocess, sys
 
@@ -121,7 +121,7 @@ else:
         print(f"index-check: warning: no tag {tag} here yet: the entry names the commit the release ran at (the tag's); HEAD stands in below")
     st = git("status", "--porcelain") if not released else None
     if st:
-        # (files git does not have count: the Makefile's wildcard builds a new source in, and a release of the commit
+        # (files git does not have count: the Makefile's `find` takes a new source in, and a release of the commit
         # has no such file; ignored ones, build/ and secrets/, do not)
         print(f"index-check: warning: the tree has changes that are not committed, or files git does not have ({len(st.splitlines())}): "
               "a release of the commit would not have them")

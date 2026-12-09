@@ -5,7 +5,7 @@ them): the entry names the release asset of the tag v<version> and the tag's com
 in and that is said; this tree's build is a preview and said so, the release's own asset (--released) is checked for
 its attestation, with the source, the tag's commit and the package's SHA-256, and a refused one is said; a file git
 does not have counts as a change; outside a git checkout it says so, not "the index would refuse it".  Run by `make
-test`."""
+release-test`."""
 import atexit, hashlib, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,8 +83,8 @@ def git(cwd, *a):
 
 
 repo = os.path.join(top, "repo")
-os.makedirs(os.path.join(repo, "src"))
-open(os.path.join(repo, "src", "main.c"), "w").write("int main(void) { return 0; }\n")
+os.makedirs(os.path.join(repo, "rust", "src"))
+open(os.path.join(repo, "rust", "src", "main.rs"), "w").write("fn main() {}\n")
 open(os.path.join(repo, ".gitignore"), "w").write("build/\n")
 git(repo, "init", "-q")
 git(repo, "add", "-A")
@@ -100,7 +100,7 @@ check(rc == 0 and "checks pass" in out and "no tag v1 here yet" in out and v.get
 check("a preview" in out and "make index-check RELEASED=" in out and not os.path.exists(ATTESTED),
       "this tree's build: said to be a preview, how to check the release's asset instead; no attestation asked for")
 git(repo, "tag", "v1")
-open(os.path.join(repo, "src", "main.c"), "a").write("/* after the tag */\n")
+open(os.path.join(repo, "rust", "src", "main.rs"), "a").write("// after the tag\n")
 git(repo, "commit", "-q", "-am", "after")
 rc, out, entry = run(repo, released=True)
 v = (entry.get("versions") or [{}])[0]
@@ -126,9 +126,9 @@ os.makedirs(os.path.join(repo, "build"))
 open(os.path.join(repo, "build", "x"), "w").write("x")
 rc, out, entry = run(repo)
 check(rc == 0 and "not committed" not in out, "a file git ignores (build/): no change")
-open(os.path.join(repo, "src", "extra.c"), "w").write("int extra;\n")
+open(os.path.join(repo, "rust", "src", "extra.rs"), "w").write("pub fn extra() {}\n")
 rc, out, entry = run(repo)
-check(rc == 0 and "files git does not have" in out, "a new source git does not have (the Makefile's wildcard builds it in): said")
+check(rc == 0 and "files git does not have" in out, "a new source git does not have (the Makefile's find takes it in): said")
 plain = os.path.join(top, "plain")
 os.makedirs(plain)
 rc, out, entry = run(plain, GIT_CEILING_DIRECTORIES=top)

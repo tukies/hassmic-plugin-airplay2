@@ -4,14 +4,15 @@ are written in: mappings, lists, block texts; no YAML library in Python's standa
 reader, hassmic-plugins' tools/workflow.py, strict where a YAML parser could read otherwise, and held to that text
 where the index's tree is beside this one): a tag releases only
 after all of CI passed; the release job is exactly the one this test allows, key for key and step for step (an
-allow-list: the checkout without a token left on disk, the compiler (zig as .github/zig.txt pins it, or Rust as
-.github/rust.txt pins it, for a plugin released in Rust), the build job's artifact into checked/ for its SHA-256
+allow-list: the checkout without a token left on disk, the compiler (Rust as .github/rust.txt pins it, file by
+file), the build job's artifact into checked/ for its SHA-256
 alone, tools/release.sh, the attestation by actions/attest-build-provenance of the package it made, in release.yml's
 own job, the release of dist/; only it names the signing key and an environment, and may write, sign and attest; no
 `if:`); its Package step and CI's "Which hassmic" step run as GitHub runs them (bash -e), against a SHA-256 or an
 sdk/VERSION that is not one (each has to fail); every action by the one commit ACTIONS names, its release tag's; CI
 is the workflow release.yml calls (workflow_call), attests and releases nothing itself, never says `secrets`, names
-no environment, goes on past no failure, runs the release's packing test, has the release job's compiler, uploads the
+no environment, goes on past no failure, runs the release's packing test and the workspace's tests, builds the
+standalone programs, has the release job's compiler, uploads the
 one artifact and keeps no cache, and checks hassmic out at sdk/VERSION's commit (a step of a name, an id and its run
 alone).  This is the author's own check: the plugin index holds every release to its own (the attestation, every
 action's commit the action's own repository's), whatever this test says.  Run by `make release-test`."""
@@ -214,8 +215,8 @@ check("pull_request" not in on, "release.yml never runs for a pull request")
 # The release job, as a list of what it may be: every key of the job and of each step, every action by its commit,
 # every text as written here (a review of 6bca341: a check that looked for what must not be there passed a step
 # that packed the build job's artifact after tools/release.sh, a step between Package and Attest that put it in
-# dist/, a curl, a git clone of a branch, an unpinned zig, `if: always()` on the job).  So nothing runs in the job
-# that attests but these steps: the checkout (no token left on disk while it builds), the zig .github/zig.txt pins
+# dist/, a curl, a git clone of a branch, an unpinned compiler, `if: always()` on the job).  So nothing runs in the job
+# that attests but these steps: the checkout (no token left on disk while it builds), the Rust .github/rust.txt pins
 # (the build job's own Compiler step, the same text), the build job's artifact into checked/, which only the
 # Package step reads, its SHA-256 alone; tools/release.sh builds, packs, signs and checks into dist/ (the one
 # writer there but the attestation's bundle); the attestation of that package, right after it; the release of dist/.
@@ -232,8 +233,7 @@ check("pull_request" not in on, "release.yml never runs for a pull request")
 ACTIONS = {"actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",                  # v7.0.1
            "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",         # v8.0.2
            "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",           # v7.0.2
-           "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8",   # v4.2.2
-           "astral-sh/setup-uv": "c18668ad3cf93ea998bef934396af7bb5c839dc7"}                # v10.2.0
+           "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8"}   # v4.2.2
 
 
 def pinned(action):
@@ -249,15 +249,10 @@ def keys(v, name, path=""):
     return []
 
 
-COMPILER = """python3 -m venv "$RUNNER_TEMP/zig"
-"$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r .github/zig.txt
-echo "PLUGIN_CC=$RUNNER_TEMP/zig/bin/python -m ziglang cc -target arm-linux-musleabihf -mcpu=cortex_a7" >> "$GITHUB_ENV\""""
-# the compiler of a plugin released in Rust instead (README.md "Rust"): the toolchain .github/rust.txt pins by
-# SHA-256, installed by tools/rustpin.sh, first on PATH for the job's later steps.  The release job's Compiler step
-# is one of the two, and the build job's the same text
+# the compiler: the Rust toolchain .github/rust.txt pins by SHA-256, installed by tools/rustpin.sh, first on PATH for
+# the job's later steps.  The release job's Compiler step is this, and the build job's the same text
 RUST_COMPILER = """rust=$(tools/rustpin.sh "$RUNNER_TEMP/rust")
 echo "$rust" >> "$GITHUB_PATH\""""
-COMPILERS = re.compile("|".join(re.escape(c) for c in (COMPILER, RUST_COMPILER)))
 PACKAGE = """[ -n "$PLUGIN_SIGNING_KEY" ] || { echo "::error::secret PLUGIN_SIGNING_KEY missing in the environment release"; exit 1; }
 id=$(python3 -c 'import json; print(json.load(open("manifest.json"))["id"])')
 sha=$(cat "checked/$id.sha256")
@@ -271,11 +266,11 @@ PUBLISH = """name=$(python3 -c 'import json; print(json.load(open("manifest.json
 cp "$BUNDLE" "$PACKAGE.sigstore.json"
 gh release create "$GITHUB_REF_NAME" dist/* --title "$name $GITHUB_REF_NAME" --generate-notes"""
 RELEASE_JOB = {
-    "needs": "checks", "runs-on": "ubuntu-24.04", "timeout-minutes": "15", "environment": "release",
+    "needs": "checks", "runs-on": "ubuntu-24.04", "timeout-minutes": "30", "environment": "release",
     "permissions": {"contents": "write", "id-token": "write", "attestations": "write"},
     "steps": [
         {"uses": pinned("actions/checkout"), "with": {"persist-credentials": "false"}},
-        {"name": "Compiler", "run": COMPILERS},
+        {"name": "Compiler", "run": RUST_COMPILER},
         {"uses": pinned("actions/download-artifact"), "with": {"name": "program", "path": "checked"}},
         {"name": "Package", "id": "package", "env": {"PLUGIN_SIGNING_KEY": "${{ secrets.PLUGIN_SIGNING_KEY }}"}, "run": PACKAGE},
         {"name": "Attest", "id": "attest", "if": "${{ !env.ACT }}", "uses": pinned("actions/attest-build-provenance"),
@@ -306,7 +301,7 @@ def unlike(got, want, where):
 
 r = jobs.get("release") or {}
 why = unlike(r, RELEASE_JOB, "jobs.release")
-check(why == "", "the release job is the one this test allows, key for key and step for step (checkout, the pinned zig, the "
+check(why == "", "the release job is the one this test allows, key for key and step for step (checkout, the pinned Rust, the "
       "build job's artifact into checked/, tools/release.sh, the attestation, the release of dist/): " + (why or "it is"))
 # no secret reaches CI: the word nowhere in build.yml (`secrets.X`, `secrets['X']`, `toJSON(secrets)` alike), and no
 # job of it names an environment (a job that names one gets that environment's secrets, the signing key's too, and
@@ -371,9 +366,10 @@ for what, content, ok in (("its SHA-256", SHA + "\n", True), ("no file", None, F
             check(args is None, f"the Package step, {what} in checked/: tools/release.sh never run ({args})")
             check("path=" not in said, f"the Package step, {what} in checked/: no package's path as its output ({said!r})")
 
-# what the release takes from outside its commit, CI's side: zig as .github/zig.txt names it, by its SHA-256, the
-# build job's Compiler step the release job's text; the build job's program the one artifact (uploaded there alone,
-# downloaded by the release job alone); no cache in the jobs whose bytes count; no `vars`, no release asset read back
+# what the release takes from outside its commit, CI's side: Rust as .github/rust.txt names it, file by file by its
+# SHA-256, the build job's Compiler step the release job's text; the build job's program the one artifact (uploaded
+# there alone, downloaded by the release job alone); no cache in the jobs whose bytes count; no `vars`, no release
+# asset read back
 allsteps = [x for w in (rel, bld) for j in (w.get("jobs") or {}).values() for x in (j.get("steps") or []) if isinstance(x, dict)]
 bsteps = [x for x in ((bld.get("jobs") or {}).get("build") or {}).get("steps", []) if isinstance(x, dict)]
 bcomp = [x for x in bsteps if x.get("name") == "Compiler"]
@@ -381,74 +377,66 @@ rcomp = next((x.get("run") for x in r.get("steps") or [] if isinstance(x, dict) 
 check(len(bcomp) == 1, f"the build job has one Compiler step ({len(bcomp)})")
 check(set(bcomp[0] if bcomp else {}) == {"name", "run"}, "the build job's Compiler step is its name and its run, nothing else (no if:, no shell)")
 check(bcomp[0].get("run") == rcomp if bcomp else False, "the build job's compiler is the release job's, the same text")
-if rcomp == COMPILER or os.path.exists(os.path.join(ROOT, ".github", "zig.txt")):
-    zigtxt = open(os.path.join(ROOT, ".github", "zig.txt")).read()
-    pins = [x for x in zigtxt.splitlines() if x.strip() and not x.startswith("#")]
-    pips = re.findall(r"pip\b[^\n]*\binstall\b[^\n]*", "\n".join(str(x.get("run", "")) for x in allsteps))
-    named = [x for x in allsteps if "PLUGIN_CC" in str(x)]
-    zig = 2 if rcomp == COMPILER else 0
-    check(len(pins) == 1, f".github/zig.txt pins one package, zig: {pins}")
-    check(re.fullmatch(r"ziglang==[0-9.]+ --hash=sha256:[0-9a-f]{64}", pins[0] if pins else "") is not None,
-          f"zig only as .github/zig.txt names it, by its version and its SHA-256: {pins[:1]}")
-    check(len(pips) == zig, f"pip installs in the build job and the release job alone, where zig is their compiler: {pips}")
-    check(all(x.endswith("install --require-hashes -r .github/zig.txt") for x in pips),
-          f"every pip install is --require-hashes -r .github/zig.txt, nothing after it: {pips}")
-    check(len(named) == zig, f"no other step names PLUGIN_CC than the zig Compiler steps ({len(named)})")
-    check(all(x.get("run") == COMPILER for x in named), "every step that names PLUGIN_CC is a zig Compiler step, as written here")
+# (no pip, no other package manager's download: the toolchain is rust.txt's alone, crates come by Cargo.lock's sums)
+pips = re.findall(r"\bpip3?\b[^\n]*", "\n".join(str(x.get("run", "")) for x in allsteps))
+check(not pips, f"no step runs pip (a download not pinned here): {pips}")
 # Rust: only as .github/rust.txt pins it, every file by its SHA-256 from static.rust-lang.org, the version
-# rust/rust-toolchain.toml names, installed by tools/rustpin.sh; never rustup (the runner's resolves the version by a
-# manifest it fetches, checked against nothing pinned here); and every step that builds Rust has it first: in its own
-# run, or after its job's Compiler step that put it on PATH
+# rust/rust-toolchain.toml names, a rust-std for each of its targets, installed by tools/rustpin.sh; never rustup
+# (the runner's resolves the version by a manifest it fetches, checked against nothing pinned here); and every step
+# that builds (make, cargo, tools/release.sh) has it first: after its job's Compiler step that put it on PATH
 rusttxt = os.path.join(ROOT, ".github", "rust.txt")
-if os.path.exists(rusttxt) or rcomp == RUST_COMPILER:
-    lines_ = [x for x in open(rusttxt).read().splitlines() if x.strip() and not x.startswith("#")] if os.path.exists(rusttxt) else []
-    tc = open(os.path.join(ROOT, "rust", "rust-toolchain.toml")).read() if os.path.exists(os.path.join(ROOT, "rust", "rust-toolchain.toml")) else ""
-    channel = re.search(r'^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$', tc, re.M)
-    form = [re.fullmatch(r"[0-9a-f]{64}  https://static\.rust-lang\.org/dist/[0-9]{4}-[0-9]{2}-[0-9]{2}/"
-                         r"(rustc|cargo|rust-std)-([0-9]+\.[0-9]+\.[0-9]+)-([a-z0-9_]+-[a-z0-9_-]+)\.tar\.xz", x) for x in lines_]
-    # (none of these passes an empty rust.txt: one version, and the three kinds, are asked of its files)
-    check(all(form), f"every line of .github/rust.txt a file of static.rust-lang.org by its SHA-256: {[x[:60] for x, m in zip(lines_, form) if not m]}")
-    check(channel is not None, "rust/rust-toolchain.toml names a version of Rust as its channel (never stable, beta or nightly)")
-    check({m.group(2) for m in form if m} == {channel.group(1) if channel else None},
-          f"Rust as .github/rust.txt pins it: the version rust/rust-toolchain.toml names, every file "
-          f"({channel and channel.group(1)}: {sorted({m.group(2) for m in form if m})})")
-    check({m.group(1) for m in form if m} == {"rustc", "cargo", "rust-std"},
-          f"rust.txt pins rustc, cargo and rust-std, each: {sorted({m.group(1) for m in form if m})}")
-    late = []
-    for w in (rel, bld):
-        for jn, j in (w.get("jobs") or {}).items():
-            have = False
-            for x in (j.get("steps") or []) if isinstance(j, dict) else []:
-                t = str(x.get("run", "")) if isinstance(x, dict) else ""
-                have |= t == RUST_COMPILER
-                if re.search(r"\bcargo\b|rust-unit|-rs\b|\brust\b", t) and not have and "tools/rustpin.sh" not in t:
-                    late.append(f"{jn}: {x.get('name')}")
-    check(not late, f"every step that builds Rust has the pinned toolchain first: {late}")
-    check(not re.search(r"\brustup\b", "\n".join(str(x.get("run", "")) for x in allsteps)), "no step runs rustup")
-    # tools/rustpin.sh refuses a file that is not the one named, before anything of it is unpacked: each file a
-    # stand-in (RUSTPIN_BASE, file://) of the right name and form whose bytes are another's
-    if lines_ and all(form):
-        import tarfile, io
-        with tempfile.TemporaryDirectory(prefix="rustpin-test-") as t:
-            for m in form:
-                name = m.group(0).split("/dist/")[1]
-                os.makedirs(os.path.join(t, "site", os.path.dirname(name)), exist_ok=True)
-                with tarfile.open(os.path.join(t, "site", name), "w:xz") as tf:
-                    # (rustpin.sh runs it as `install.sh --prefix=DIR --disable-ldconfig`: the prefix is $1.  With $2
-                    # mkdir was given --disable-ldconfig/bin, an option it refuses: nothing was ever installed, and a
-                    # download taken unchecked passed "installs nothing" until that rule was a check of its own)
-                    body = b"#!/bin/sh\nmkdir -p \"${1#--prefix=}/bin\" && touch \"${1#--prefix=}/bin/unpacked\"\n"
-                    ti = tarfile.TarInfo(os.path.basename(name)[:-len(".tar.xz")] + "/install.sh")
-                    ti.size, ti.mode = len(body), 0o755
-                    tf.addfile(ti, io.BytesIO(body))
-            run_ = subprocess.run(["sh", os.path.join(ROOT, "tools", "rustpin.sh"), os.path.join(t, "out")], capture_output=True, text=True,
-                                  env=dict(os.environ, RUSTPIN_BASE="file://" + os.path.join(t, "site") + "/"))
-            last = run_.stderr.strip().splitlines()[-1:] if run_.stderr.strip() else ""
-            check(run_.returncode != 0, f"tools/rustpin.sh, a download that is not the file named: fails, a status not 0 ({run_.returncode} {last})")
-            check("is not the file .github/rust.txt names" in run_.stderr,
-                  f"tools/rustpin.sh, a download that is not the file named: says it is not the file .github/rust.txt names, its SHA-256 ({last})")
-            check(run_.stdout.strip() == "", f"tools/rustpin.sh, a download that is not the file named: names no folder ({run_.stdout.strip()[:80]!r})")
-            check(not os.path.exists(os.path.join(t, "out", "bin")), "tools/rustpin.sh, a download that is not the file named: unpacks and installs nothing")
+lines_ = [x for x in open(rusttxt).read().splitlines() if x.strip() and not x.startswith("#")] if os.path.exists(rusttxt) else []
+tc = open(os.path.join(ROOT, "rust", "rust-toolchain.toml")).read() if os.path.exists(os.path.join(ROOT, "rust", "rust-toolchain.toml")) else ""
+channel = re.search(r'^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$', tc, re.M)
+targets = re.search(r"^targets = \[([^\]]*)\]$", tc, re.M)
+targets = set(re.findall(r'"([a-z0-9_]+-[a-z0-9_-]+)"', targets.group(1))) if targets else set()
+form = [re.fullmatch(r"[0-9a-f]{64}  https://static\.rust-lang\.org/dist/[0-9]{4}-[0-9]{2}-[0-9]{2}/"
+                     r"(rustc|cargo|rust-std)-([0-9]+\.[0-9]+\.[0-9]+)-([a-z0-9_]+-[a-z0-9_-]+)\.tar\.xz", x) for x in lines_]
+# (none of these passes an empty rust.txt: one version, and the three kinds, are asked of its files)
+check(all(form), f"every line of .github/rust.txt a file of static.rust-lang.org by its SHA-256: {[x[:60] for x, m in zip(lines_, form) if not m]}")
+check(channel is not None, "rust/rust-toolchain.toml names a version of Rust as its channel (never stable, beta or nightly)")
+check({m.group(2) for m in form if m} == {channel.group(1) if channel else None},
+      f"Rust as .github/rust.txt pins it: the version rust/rust-toolchain.toml names, every file "
+      f"({channel and channel.group(1)}: {sorted({m.group(2) for m in form if m})})")
+check({m.group(1) for m in form if m} == {"rustc", "cargo", "rust-std"},
+      f"rust.txt pins rustc, cargo and rust-std, each: {sorted({m.group(1) for m in form if m})}")
+stds = {m.group(3) for m in form if m and m.group(1) == "rust-std"}
+check(targets and targets <= stds, f"rust.txt pins the rust-std of every target rust/rust-toolchain.toml names: {sorted(targets - stds) or sorted(targets)}")
+late = []
+for w in (rel, bld):
+    for jn, j in (w.get("jobs") or {}).items():
+        have = False
+        for x in (j.get("steps") or []) if isinstance(j, dict) else []:
+            t = str(x.get("run", "")) if isinstance(x, dict) else ""
+            have |= t == RUST_COMPILER
+            if re.search(r"\bcargo\b|\bmake\b|tools/release\.sh", t) and not have:
+                late.append(f"{jn}: {x.get('name')}")
+check(not late, f"every step that builds Rust has the pinned toolchain first: {late}")
+check(not re.search(r"\brustup\b", "\n".join(str(x.get("run", "")) for x in allsteps)), "no step runs rustup")
+# tools/rustpin.sh refuses a file that is not the one named, before anything of it is unpacked: each file a
+# stand-in (RUSTPIN_BASE, file://) of the right name and form whose bytes are another's
+if lines_ and all(form):
+    import tarfile, io
+    with tempfile.TemporaryDirectory(prefix="rustpin-test-") as t:
+        for m in form:
+            name = m.group(0).split("/dist/")[1]
+            os.makedirs(os.path.join(t, "site", os.path.dirname(name)), exist_ok=True)
+            with tarfile.open(os.path.join(t, "site", name), "w:xz") as tf:
+                # (rustpin.sh runs it as `install.sh --prefix=DIR --disable-ldconfig`: the prefix is $1.  With $2
+                # mkdir was given --disable-ldconfig/bin, an option it refuses: nothing was ever installed, and a
+                # download taken unchecked passed "installs nothing" until that rule was a check of its own)
+                body = b"#!/bin/sh\nmkdir -p \"${1#--prefix=}/bin\" && touch \"${1#--prefix=}/bin/unpacked\"\n"
+                ti = tarfile.TarInfo(os.path.basename(name)[:-len(".tar.xz")] + "/install.sh")
+                ti.size, ti.mode = len(body), 0o755
+                tf.addfile(ti, io.BytesIO(body))
+        run_ = subprocess.run(["sh", os.path.join(ROOT, "tools", "rustpin.sh"), os.path.join(t, "out")], capture_output=True, text=True,
+                              env=dict(os.environ, RUSTPIN_BASE="file://" + os.path.join(t, "site") + "/"))
+        last = run_.stderr.strip().splitlines()[-1:] if run_.stderr.strip() else ""
+        check(run_.returncode != 0, f"tools/rustpin.sh, a download that is not the file named: fails, a status not 0 ({run_.returncode} {last})")
+        check("is not the file .github/rust.txt names" in run_.stderr,
+              f"tools/rustpin.sh, a download that is not the file named: says it is not the file .github/rust.txt names, its SHA-256 ({last})")
+        check(run_.stdout.strip() == "", f"tools/rustpin.sh, a download that is not the file named: names no folder ({run_.stdout.strip()[:80]!r})")
+        check(not os.path.exists(os.path.join(t, "out", "bin")), "tools/rustpin.sh, a download that is not the file named: unpacks and installs nothing")
 ups = [(n, x) for n, j in (bld.get("jobs") or {}).items() for x in (j.get("steps") or []) if isinstance(x, dict) and "upload-artifact" in str(x.get("uses"))]
 check(len(ups) == 1, f"one artifact uploaded in build.yml: {[n for n, _ in ups]}")
 check(ups[0][0] == "build" if len(ups) == 1 else False, f"the artifact uploaded by the build job, whose program it is: {[n for n, _ in ups]}")
@@ -467,8 +455,14 @@ check(all(u == "./.github/workflows/build.yml" or u in {f"{a}@{c}" for a, c in A
 bon = bld.get("on") or {}
 check("workflow_call" in bon, f"build.yml is CI: called by release.yml, run for pushes and pull requests: {list(bon)}")
 check("tags" not in str(bon.get("push")), f"build.yml runs for no tag's push (it releases nothing itself): {bon.get('push')}")
+# (the repository's branch is master: a filter naming another, main, ran CI for no push at all)
+check((bon.get("push") or {}).get("branches") == ["master"], f"build.yml runs for every push to master, the repository's branch: {bon.get('push')}")
 check("release" not in (bld.get("jobs") or {}), f"build.yml has no release job: {sorted(bld.get('jobs') or {})}")
 check("make release-test" in str(bld), "CI runs the release's packing test (make release-test)")
+bruns = [str(x.get("run", "")) for x in bsteps]
+check(any(re.search(r"(?m)^make unit$", x) for x in bruns), "the build job runs every test of the Rust workspace (make unit)")
+check(any(re.search(r"(?m)^make\b(?=.*\bbuild/standalone-aarch64\b)(?=.*\bbuild/standalone-x86_64\b)", x) for x in bruns),
+      "the build job builds the standalone program for aarch64 and x86_64")
 # (the index takes only the provenance whose signer and run are both release.yml, for a tag's push: one made in
 # build.yml, called, would name build.yml)
 check("attest" not in btext, "nothing in build.yml attests")

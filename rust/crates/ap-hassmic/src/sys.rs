@@ -1,6 +1,7 @@
 //! The few functions of musl that std does not offer, declared by hand: Rust's musl targets link musl statically
-//! anyway (std is built on it), so these are no dependency.  Layouts are musl's, for 32-bit ARM and x86-64 alike
-//! (each field noted where the two differ).  Constants are Linux's, the same on both.
+//! anyway (std is built on it), so these are no dependency.  Layouts are musl's, for 32-bit ARM (the Echo), x86-64
+//! and AArch64 (tests on a PC or a Raspberry Pi; each field noted where 32 and 64 bits differ).  Constants are
+//! Linux's, the same on all three.
 #![allow(non_camel_case_types, dead_code)]
 use std::os::raw::{c_int, c_long, c_void};
 
@@ -10,6 +11,7 @@ pub const POLLIN: i16 = 1;
 pub const POLLOUT: i16 = 4;
 pub const POLLERR: i16 = 8;
 pub const POLLHUP: i16 = 16;
+pub const POLLNVAL: i16 = 32;
 pub const SOL_SOCKET: c_int = 1;
 pub const SCM_RIGHTS: c_int = 1;
 pub const SO_KEEPALIVE: c_int = 9;
@@ -85,13 +87,13 @@ pub fn recv_fd(fd: c_int, b: &mut [u8], flags: c_int) -> Result<usize, i32> {
     if n < 0 { Err(errno()) } else { Ok(n as usize) }
 }
 
-/// poll's revents per descriptor, or Err(errno)
 /// write(2) on a descriptor (a music stream): the bytes taken, or errno ("would block" is EAGAIN)
 pub fn write_fd(fd: c_int, b: &[u8]) -> Result<usize, i32> {
     let n = unsafe { write(fd, b.as_ptr() as *const c_void, b.len()) };
     if n < 0 { Err(errno()) } else { Ok(n as usize) }
 }
 
+/// poll's revents per descriptor, or Err(errno)
 pub fn poll_fds(fds: &mut [pollfd], timeout_ms: i32) -> Result<i32, i32> {
     let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
     if n < 0 { Err(errno()) } else { Ok(n) }
@@ -124,7 +126,7 @@ pub fn recv_packet(fd: c_int, buf: &mut [u8]) -> Result<(usize, Option<c_int>), 
     // cmsghdr: a size_t length, int level, int type, then the data at the header's size rounded up to a long
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(control.as_ptr() as *const u8, std::mem::size_of_val(&control)) };
     let w = std::mem::size_of::<usize>();
-    let hdr = (w + 8 + w - 1) / w * w;
+    let hdr = (w + 8).next_multiple_of(w);
     let mut got = None;
     let mut off = 0usize;
     let end = h.controllen.min(bytes.len());
@@ -142,7 +144,7 @@ pub fn recv_packet(fd: c_int, buf: &mut [u8]) -> Result<(usize, Option<c_int>), 
                 k += 4;
             }
         }
-        off += (len + w - 1) / w * w;
+        off += len.next_multiple_of(w);
     }
     Ok((n, got))
 }
@@ -152,10 +154,29 @@ extern "C" {
     fn libc_close(fd: c_int) -> c_int;
 }
 
+// system call numbers (sdk/filter.def has ARM's and x86-64's; AArch64's are the generic table's)
 #[cfg(target_arch = "arm")]
-mod nr { pub const GETPID: i32 = 20; pub const GETTID: i32 = 224; pub const TGKILL: i32 = 268; }
+mod nr { pub const GETPID: i32 = 20; pub const GETTID: i32 = 224; pub const TGKILL: i32 = 268; pub const CLOCK_GETTIME: i32 = 263; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const GETPID: i32 = 39; pub const GETTID: i32 = 186; pub const TGKILL: i32 = 234; }
+mod nr { pub const GETPID: i32 = 39; pub const GETTID: i32 = 186; pub const TGKILL: i32 = 234; pub const CLOCK_GETTIME: i32 = 228; }
+#[cfg(target_arch = "aarch64")]
+mod nr { pub const GETPID: i32 = 172; pub const GETTID: i32 = 178; pub const TGKILL: i32 = 131; pub const CLOCK_GETTIME: i32 = 113; }
+#[cfg(not(any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("ap-hassmic's sys.rs knows the system calls of arm, x86_64 and aarch64 only");
+
+const CLOCK_MONOTONIC: c_long = 1;
+
+/// CLOCK_MONOTONIC in microseconds: the clock MUSIC_POS's `at` is on, and std's Instant's.  By the system call
+/// itself, with the kernel's own `struct timespec` of the call (two longs: on ARM the 32-bit call 263, whose seconds
+/// last 68 years of uptime), not musl's wrapper, which on 32-bit ARM takes a 64-bit time_t and calls
+/// clock_gettime64 (403, above what the sandbox allows: ENOSYS, then its fallback; this skips the detour)
+pub fn now_us() -> u64 {
+    let mut ts: [c_long; 2] = [0, 0];
+    let r = unsafe { syscall(nr::CLOCK_GETTIME as c_long, CLOCK_MONOTONIC, ts.as_mut_ptr()) };
+    if r != 0 { return 0; }
+    let (s, ns) = (u64::try_from(ts[0]).unwrap_or(0), u64::try_from(ts[1]).unwrap_or(0));
+    s.saturating_mul(1_000_000).saturating_add(ns / 1000)
+}
 
 /// The development flag (the plugin's card): a system call the sandbox refuses raises SIGSYS instead of answering
 /// EPERM.  The handler writes which call it was into the log (a write, all a handler can do), then the signal again
@@ -163,7 +184,7 @@ mod nr { pub const GETPID: i32 = 39; pub const GETTID: i32 = 186; pub const TGKI
 extern "C" fn on_sigsys(sig: c_int, info: *const u8, _uc: *const c_void) {
     // siginfo_t: three ints, then the union aligned to a pointer: _sigsys { void *call_addr; int syscall; ... }
     let p = std::mem::size_of::<usize>();
-    let off = (12 + p - 1) / p * p + p;
+    let off = 12usize.next_multiple_of(p) + p;
     let mut nr = unsafe { std::ptr::read_unaligned(info.add(off) as *const i32) };
     let mut b = [0u8; 120];
     let head = b"the sandbox refused system call ";
@@ -189,4 +210,33 @@ extern "C" fn on_sigsys(sig: c_int, info: *const u8, _uc: *const c_void) {
 pub fn sigsys_handler() {
     let sa = sigaction_t { handler: on_sigsys as extern "C" fn(c_int, *const u8, *const c_void) as usize, mask: [0; 32], flags: SA_SIGINFO, restorer: 0 };
     unsafe { sigaction(SIGSYS, &sa, std::ptr::null_mut()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The system call numbers and the kernel's timespec of this target (on armv7: the 32-bit call 263 and two 32-bit
+    // longs), checked where they run: under qemu-arm in CI (make arm-unit), natively on the host
+    #[test]
+    fn now_us_is_the_monotonic_clock() {
+        let (a, i) = (now_us(), std::time::Instant::now());
+        assert!(a > 0, "clock_gettime ({}) answered", nr::CLOCK_GETTIME);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (b, e) = (now_us(), i.elapsed().as_micros() as u64);
+        assert!(b >= a + 20_000, "{a} then {b}");
+        // the same clock as std's Instant: what passed agrees within a generous margin (an emulator is slow)
+        assert!((b - a).abs_diff(e) < 500_000, "{} us by now_us, {e} us by Instant", b - a);
+    }
+
+    #[test]
+    fn the_process_calls_are_this_targets() {
+        let pid = unsafe { syscall(nr::GETPID as c_long) };
+        assert_eq!(pid, std::process::id() as c_long, "getpid ({})", nr::GETPID);
+        let tid = unsafe { syscall(nr::GETTID as c_long) };
+        assert!(tid > 0, "gettid ({}) answered {tid}", nr::GETTID);
+        // tgkill with signal 0 checks the thread is there and sends nothing
+        let none: c_long = 0;
+        assert_eq!(unsafe { syscall(nr::TGKILL as c_long, pid, tid, none) }, 0, "tgkill ({})", nr::TGKILL);
+    }
 }

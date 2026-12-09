@@ -1,8 +1,8 @@
+# build output (make), the Rust workspace's, a local rustup (make rustup)
 build/
-secrets/
+rust/target/
 toolchain/
-rust/target/
-__pycache__/
-rust/target/
+# your author key (make key): never in git; keys/author.pub is committed
 secrets/
-build/
+__pycache__/
+.DS_Store

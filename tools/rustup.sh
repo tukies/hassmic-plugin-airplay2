@@ -1,7 +1,8 @@
 #!/bin/sh
-# rustup into toolchain/ of this tree (git-ignored; nothing outside it, no shell profile touched): its installer from
-# rustup's own site, held to the SHA-256 the site publishes beside it; then the toolchain and the two targets that
-# rust/rust-toolchain.toml names.  CI's runners have rustup already and skip this.  Rust is optional: README.md "Rust".
+# rustup into toolchain/ of this tree (git-ignored; nothing outside it, no shell profile touched), for x86_64 Linux:
+# its installer from rustup's own site, held to the SHA-256 the site publishes beside it; then the toolchain and the
+# targets that rust/rust-toolchain.toml names.  Elsewhere (a Mac, a Pi) use rustup from your PATH: the Makefile takes
+# cargo from there when toolchain/ has none.  CI uses neither: it installs .github/rust.txt's files (tools/rustpin.sh).
 set -e
 cd "$(dirname "$0")/.."
 url=https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init

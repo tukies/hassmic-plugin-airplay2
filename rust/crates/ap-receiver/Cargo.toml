@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+description = "The AirPlay 2 engine: RTSP, pairing, SETUP, streams, PTP-timed playback, over ap_host::Host"
 
 [dependencies]
 ap-host = { path = "../ap-host" }
@@ -12,3 +13,7 @@ ap-proto = { path = "../ap-proto" }
 ap-ptp = { path = "../ap-ptp" }
 ap-audio = { path = "../ap-audio" }
 plist = "1"
+
+[dev-dependencies]
+ap-standalone = { path = "../ap-standalone" }
+ap-testsender = { path = "../ap-testsender" }

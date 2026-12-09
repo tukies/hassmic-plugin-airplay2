@@ -1,0 +1,25 @@
+[package]
+name = "ap-testsender"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "A fake Apple AirPlay 2 sender for loopback tests (dev/test only; never runs in the hassmic sandbox)"
+
+# Deliberately independent of ap-hap / ap-proto: its own TLV8, SRP client, HAP channel and RTP
+# encryption, so an end-to-end run cross-checks the receiver's implementations.
+[dependencies]
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+num-bigint = "0.4"
+getrandom = "0.2"
+plist = "1"
+libc = "0.2"
+
+[dev-dependencies]
+sha1 = "0.10"
+
+[[bin]]
+name = "testsender"
+path = "src/bin/testsender.rs"

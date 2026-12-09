@@ -1,33 +1,34 @@
-# A tag v<version>: the release.  First the whole of CI (build.yml, called: the program built twice, the Rust build,
-# both on ARM under qemu, the test in hassmic's PC build); then the job "release" builds the program again (it has to
-# be the build job's, byte for byte), packs it and signs the manifest with your author key (tools/release.sh), attests
-# the package (actions/attest-build-provenance: a GitHub artifact attestation, Sigstore, that this repository's
-# workflow, at this commit, on a runner GitHub hosts, built these bytes), and publishes it as the release's asset
-# <id>-<version>.hmp with the attestation's bundle beside it.  The plugin index lists a version only with that
-# attestation, verified against its entry (source, commit, the package's SHA-256, a GitHub-hosted runner, and this
-# file, .github/workflows/release.yml, as both the workflow that signed and the one the run was for, started by the
-# push of the tag the release is under): a package uploaded by hand, built anywhere else, attested by another
-# workflow, by this one called from another or run by hand, is not listed (README.md "Getting listed").  So the
-# attestation step stays in this file's own job, and this file runs for a tag's push and nothing else.  What the
-# attestation does not say is what this workflow does: the index's maintainer reads it and all it runs (build.yml,
-# tools/release.sh, the Makefile, the actions by their commits).  Nothing of what goes into the package may come from
-# outside that commit: no action (`uses:`) not pinned by a commit of the action's own repository (one on its tags or
-# branches: GitHub runs a fork's commit under the original's name too, an impostor commit, which the index refuses),
-# all the way down (a composite action's own steps, a called workflow's, a docker action's image and its Dockerfile's
-# `FROM`, by the same rule), no artifact of another job or run (one only to compare a build of its own with), no
-# other job's outputs (`needs.*.outputs`) but a SHA-256 to compare with, nothing of the event's payload
-# (`github.event.*`; a tag's annotation is not in the commit) but the tag's name, no other repository checked out at
-# a ref that moves (a branch or a tag; a commit's id stays), no container image (`container:`, `docker://`) not
-# pinned by its digest, no cache (`actions/cache`, the caches `setup-*` actions keep, which other runs write), no
-# `vars` and no secret as an input (the signing key aside, which only the release job's environment holds: no other
-# job names an environment, whose secrets it would get), no release asset already there, no toolchain resolved online
-# by a channel (rustup's `stable`, `beta` or `nightly`, in a `rust-toolchain.toml` or on its command line), and no
-# download not pinned by its hash; and a re-run of an old run, which GitHub attests as that tag's push again, has to
+# A tag v<version>: the release.  First the whole of CI (build.yml, called: the plugin built twice, the release's
+# packing test, the workspace's tests, the standalone programs, the SDK check); then the job "release" builds the
+# plugin again with the Rust .github/rust.txt pins (it has to be the build job's, byte for byte), packs it and signs
+# the manifest with your author key (tools/release.sh), attests the package (actions/attest-build-provenance: a
+# GitHub artifact attestation, Sigstore, that this repository's workflow, at this commit, on a runner GitHub hosts,
+# built these bytes), and publishes it as the release's asset <id>-<version>.hmp with the attestation's bundle beside
+# it.  The plugin index lists a version only with that attestation, verified against its entry (source, commit, the
+# package's SHA-256, a GitHub-hosted runner, and this file, .github/workflows/release.yml, as both the workflow that
+# signed and the one the run was for, started by the push of the tag the release is under): a package uploaded by
+# hand, built anywhere else, attested by another workflow, by this one called from another or run by hand, is not
+# listed (README.md "Releases").  So the attestation step stays in this file's own job, and this file runs for a
+# tag's push and nothing else.  What the attestation does not say is what this workflow does: the index's maintainer
+# reads it and all it runs (build.yml, tools/release.sh, the Makefile, the actions by their commits).  Nothing of
+# what goes into the package may come from outside that commit: no action (`uses:`) not pinned by a commit of the
+# action's own repository (one on its tags or branches: GitHub runs a fork's commit under the original's name too,
+# an impostor commit, which the index refuses), all the way down (a composite action's own steps, a called
+# workflow's, a docker action's image and its Dockerfile's `FROM`, by the same rule), no artifact of another job or
+# run (one only to compare a build of its own with), no other job's outputs (`needs.*.outputs`) but a SHA-256 to
+# compare with, nothing of the event's payload (`github.event.*`; a tag's annotation is not in the commit) but the
+# tag's name, no other repository checked out at a ref that moves (a branch or a tag; a commit's id stays), no
+# container image (`container:`, `docker://`) not pinned by its digest, no cache (`actions/cache`, the caches
+# `setup-*` actions keep, which other runs write), no `vars` and no secret as an input (the signing key aside, which
+# only the release job's environment holds: no other job names an environment, whose secrets it would get), no
+# release asset already there, no toolchain resolved online by a channel (rustup's `stable`, `beta` or `nightly`, in
+# a `rust-toolchain.toml` or on its command line), and no download not pinned by its hash (crates come by
+# rust/Cargo.lock's checksums); and a re-run of an old run, which GitHub attests as that tag's push again, has to
 # make the same bytes.
 #
 # Your key is a secret of the environment "release" (PLUGIN_SIGNING_KEY: base64 of secrets/author.key, made by
-# `make key`), which only the release job names: builds of pull requests never run with it.  The template itself has
-# no key and no secret: the release refuses until you made your own (README.md "Releases").
+# `make key`), which only the release job names: builds of pull requests never run with it.  The release refuses
+# until keys/author.pub is committed and manifest.json's source is this repository (README.md "Releases").
 # Under nektos/act everything runs except the attestation and the publishing, which only say what they would do (act
 # has no OIDC token to sign with).  Every action is pinned by its commit (the tag it was in a comment beside it): a tag
 # moved in the action's own repository changes nothing that runs here, in the job that holds the signing key least of
@@ -50,7 +51,7 @@ jobs:
   release:
     needs: checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write             # the release and its assets
@@ -60,12 +61,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
-      # zig 0.13.0 as the build job has it: the ziglang wheel by its SHA-256 (.github/zig.txt)
+      # Rust as the build job has it: .github/rust.txt's files by their SHA-256 (tools/rustpin.sh), first on PATH
       - name: Compiler
         run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r .github/zig.txt
-          echo "PLUGIN_CC=$RUNNER_TEMP/zig/bin/python -m ziglang cc -target arm-linux-musleabihf -mcpu=cortex_a7" >> "$GITHUB_ENV"
+          rust=$(tools/rustpin.sh "$RUNNER_TEMP/rust")
+          echo "$rust" >> "$GITHUB_PATH"
       # the build job's program, which the tests ran: the one built here has to be it, byte for byte (only its
       # SHA-256 is read, by the Package step; what is packed is built there)
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8

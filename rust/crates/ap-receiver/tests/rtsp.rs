@@ -1,0 +1,1937 @@
+//! The receiver's RTSP handling against a mock host: real loopback sockets, the test calls the event methods as the
+//! host's loop would. The sender side is ap-testsender's own TLV8/SRP/HAP code (written independently of ap-hap),
+//! so pairing and the encrypted channel are cross-checked.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use ap_host::{Host, HostError, HostResult, MusicCmd, MusicState, UdpSock};
+use ap_receiver::{Config, Receiver, VolumeMode};
+use ap_testsender::hap::{ChannelKind, HapChannel};
+use ap_testsender::pairing::TransientSetup;
+use ap_testsender::rtsp::{parse_request, parse_response, Response};
+use plist::{Dictionary, Value};
+
+const LISTEN_BASE: u16 = 28940;
+
+#[derive(Default)]
+struct Mock {
+    start: Option<Instant>,
+    skew_us: Cell<u64>,
+    logs: Vec<String>,
+    announces: Vec<(u8, String, Vec<String>)>,
+    withdrawn: Vec<u8>,
+    /// port asked for -> (fd handed out, its local port)
+    ptp: Vec<(u16, RawFd, u16)>,
+    ptp_sent: Vec<(u16, Ipv4Addr, u16, Vec<u8>)>,
+    /// entry -> (fd, port, handle)
+    udp: Vec<(u8, RawFd, u16, u32)>,
+    udp_sent: Vec<(u32, Ipv4Addr, u16, Vec<u8>)>,
+    music: Option<UnixStream>,
+    music_fd: Option<RawFd>,
+    music_opens: Vec<(u32, u8)>,
+    music_states: Vec<(MusicState, String, String)>,
+    music_closes: usize,
+    /// the next this many MUSIC_OPENs answer BUSY (hassmic still ends the stream before)
+    music_busy: u32,
+    volumes: Vec<u8>,
+    volume_busy: bool,
+    store: HashMap<String, Vec<u8>>,
+    watched: Vec<RawFd>,
+    /// the host asks for the per-request trace
+    tracing: bool,
+    traces: Vec<String>,
+}
+
+impl Host for Mock {
+    fn now_us(&self) -> u64 {
+        let e = self.start.map_or(0, |s| s.elapsed().as_micros() as u64);
+        1_000_000_000 + e + self.skew_us.get()
+    }
+    fn log(&mut self, line: &str) {
+        eprintln!("[rx] {line}");
+        self.logs.push(line.to_string());
+    }
+    fn tracing(&self) -> bool {
+        self.tracing
+    }
+    fn trace(&mut self, line: &str) {
+        eprintln!("[trace] {line}");
+        self.traces.push(line.to_string());
+    }
+    fn listen(&mut self, entry: u8) -> HostResult<u16> {
+        Ok(LISTEN_BASE + u16::from(entry))
+    }
+    fn announce(&mut self, entry: u8, name: &str, txt: &[String]) -> HostResult<()> {
+        self.announces.push((entry, name.to_string(), txt.to_vec()));
+        Ok(())
+    }
+    fn withdraw(&mut self, entry: u8) {
+        self.withdrawn.push(entry);
+    }
+    fn ptp_open(&mut self, port: u16) -> HostResult<RawFd> {
+        let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| HostError::Failed)?;
+        s.set_nonblocking(true).map_err(|_| HostError::Failed)?;
+        let local = s.local_addr().map_err(|_| HostError::Failed)?.port();
+        let fd = s.into_raw_fd();
+        self.ptp.push((port, fd, local));
+        Ok(fd)
+    }
+    fn ptp_send(&mut self, from: u16, to: Ipv4Addr, port: u16, data: &[u8]) -> HostResult<()> {
+        self.ptp_sent.push((from, to, port, data.to_vec()));
+        Ok(())
+    }
+    fn udp_open(&mut self, entry: u8) -> HostResult<UdpSock> {
+        let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| HostError::Failed)?;
+        s.set_nonblocking(true).map_err(|_| HostError::Failed)?;
+        let port = s.local_addr().map_err(|_| HostError::Failed)?.port();
+        let fd = s.into_raw_fd();
+        let handle = u32::from(entry) + 1;
+        self.udp.push((entry, fd, port, handle));
+        Ok(UdpSock { fd, port, handle })
+    }
+    fn udp_peer(&mut self, _handle: u32, _to: Ipv4Addr, _port: u16) -> HostResult<()> {
+        Ok(())
+    }
+    fn udp_sendto(&mut self, handle: u32, to: Ipv4Addr, port: u16, data: &[u8]) -> HostResult<()> {
+        self.udp_sent.push((handle, to, port, data.to_vec()));
+        Ok(())
+    }
+    fn music_open(&mut self, rate: u32, channels: u8) -> HostResult<RawFd> {
+        if self.music.is_some() {
+            return Err(HostError::Busy);
+        }
+        if self.music_busy > 0 {
+            self.music_busy -= 1;
+            return Err(HostError::Busy);
+        }
+        let (ours, theirs) = UnixStream::pair().map_err(|_| HostError::Failed)?;
+        ours.set_nonblocking(true).map_err(|_| HostError::Failed)?;
+        theirs.set_nonblocking(true).map_err(|_| HostError::Failed)?;
+        self.music = Some(ours);
+        let fd = theirs.into_raw_fd();
+        self.music_fd = Some(fd);
+        self.music_opens.push((rate, channels));
+        Ok(fd)
+    }
+    fn music_state(&mut self, state: MusicState, title: &str, artist: &str) {
+        self.music_states.push((state, title.to_string(), artist.to_string()));
+    }
+    fn music_close(&mut self) {
+        self.music = None;
+        self.music_fd = None;
+        self.music_closes += 1;
+    }
+    fn volume_set(&mut self, percent: u8) -> HostResult<()> {
+        if self.volume_busy {
+            return Err(HostError::Busy);
+        }
+        self.volumes.push(percent);
+        Ok(())
+    }
+    fn store_get(&mut self, key: &str) -> HostResult<Option<Vec<u8>>> {
+        Ok(self.store.get(key).cloned())
+    }
+    fn store_put(&mut self, key: &str, value: &[u8]) -> HostResult<()> {
+        self.store.insert(key.to_string(), value.to_vec());
+        Ok(())
+    }
+    fn watch(&mut self, fd: RawFd) {
+        if !self.watched.contains(&fd) {
+            self.watched.push(fd);
+        }
+    }
+    fn unwatch(&mut self, fd: RawFd) {
+        self.watched.retain(|&w| w != fd);
+    }
+}
+
+struct Rig {
+    rx: Receiver,
+    h: Mock,
+    listener: TcpListener,
+}
+
+struct Client {
+    sock: TcpStream,
+    server_fd: RawFd,
+    cseq: u32,
+    cipher: Option<HapChannel>,
+    raw: Vec<u8>,
+    plain: Vec<u8>,
+    shared: Vec<u8>,
+}
+
+fn cfg(volume_mode: VolumeMode) -> Config {
+    Config {
+        name: "Kitchen".into(),
+        volume_mode,
+        latency_offset_ms: 0,
+        rtsp_entry: 0,
+        event_entry: 1,
+        data_entry: 2,
+        rc_entry: Some(3),
+        rt_data_udp: 0,
+        rt_control_udp: 1,
+    }
+}
+
+fn dict(items: Vec<(&str, Value)>) -> Value {
+    let mut d = Dictionary::new();
+    for (k, v) in items {
+        d.insert(k.to_string(), v);
+    }
+    Value::Dictionary(d)
+}
+
+fn bplist(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    plist::to_writer_binary(&mut out, v).unwrap();
+    out
+}
+
+fn uint(v: u64) -> Value {
+    Value::Integer(v.into())
+}
+
+fn get_u64(v: &Value, k: &str) -> Option<u64> {
+    v.as_dictionary()?.get(k)?.as_unsigned_integer()
+}
+
+impl Rig {
+    fn new(mode: VolumeMode) -> Rig {
+        let mut h = Mock { start: Some(Instant::now()), ..Mock::default() };
+        let mut rx = Receiver::new(cfg(mode));
+        rx.start(&mut h);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Rig { rx, h, listener }
+    }
+
+    /// A sender's connection to listen entry ENTRY, accepted by "the host".
+    fn connect(&mut self, entry: u8) -> (TcpStream, RawFd) {
+        self.connect_as(entry, None)
+    }
+
+    /// As [`Rig::connect`], the host saying it came from FROM (another sender's address: every test socket is
+    /// 127.0.0.1's, and macOS has no other loopback address) when there is one.
+    fn connect_as(&mut self, entry: u8, from: Option<Ipv4Addr>) -> (TcpStream, RawFd) {
+        let client = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = self.listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let fd = server.as_raw_fd();
+        let SocketAddr::V4(mut peer) = peer else { panic!("v4") };
+        if let Some(ip) = from {
+            peer.set_ip(ip);
+        }
+        self.rx.accepted(&mut self.h, entry, OwnedFd::from(server), peer);
+        (client, fd)
+    }
+
+    fn client(&mut self) -> Client {
+        self.client_from(None)
+    }
+
+    /// A connection from another sender, at address IP (see [`Rig::connect_as`]).
+    fn client_at(&mut self, ip: Ipv4Addr) -> Client {
+        self.client_from(Some(ip))
+    }
+
+    fn client_from(&mut self, from: Option<Ipv4Addr>) -> Client {
+        let (sock, server_fd) = self.connect_as(0, from);
+        assert!(self.h.watched.contains(&server_fd), "the RTSP connection is watched");
+        Client { sock, server_fd, cseq: 0, cipher: None, raw: Vec::new(), plain: Vec::new(), shared: Vec::new() }
+    }
+
+    fn pump(&mut self, fd: RawFd) {
+        self.rx.readable(&mut self.h, fd);
+    }
+
+    fn advance(&mut self, us: u64) {
+        self.h.skew_us.set(self.h.skew_us.get() + us);
+        self.rx.tick(&mut self.h);
+    }
+
+    fn fd_of_udp(&self, entry: u8) -> (RawFd, u16) {
+        let u = self.h.udp.iter().find(|u| u.0 == entry).unwrap();
+        (u.1, u.2)
+    }
+}
+
+impl Client {
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        let wire = match self.cipher.as_mut() {
+            Some(c) => c.encrypt(bytes).unwrap(),
+            None => bytes.to_vec(),
+        };
+        self.sock.set_nonblocking(false).unwrap();
+        self.sock.write_all(&wire).unwrap();
+        self.sock.set_nonblocking(true).unwrap();
+    }
+
+    fn request_bytes(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        self.cseq += 1;
+        let mut s = format!("{method} {path} RTSP/1.0\r\nCSeq: {}\r\n", self.cseq);
+        for (k, v) in headers {
+            s.push_str(&format!("{k}: {v}\r\n"));
+        }
+        s.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let mut b = s.into_bytes();
+        b.extend_from_slice(body);
+        b
+    }
+
+    /// Bytes from the receiver, deciphered; None once it closed (what came before the end is kept).
+    fn read_some(&mut self) -> Option<()> {
+        let mut buf = [0u8; 65536];
+        let mut open = true;
+        loop {
+            match self.sock.read(&mut buf) {
+                Ok(0) => {
+                    open = false;
+                    break;
+                }
+                Ok(n) => self.raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        match self.cipher.as_mut() {
+            Some(c) => {
+                let p = c.decrypt(&mut self.raw).unwrap();
+                self.plain.extend_from_slice(&p);
+            }
+            None => self.plain.append(&mut self.raw),
+        }
+        open.then_some(())
+    }
+
+    fn response(&mut self, rig: &mut Rig) -> Response {
+        for _ in 0..200 {
+            rig.pump(self.server_fd);
+            let alive = self.read_some();
+            if let Some((r, n)) = parse_response(&self.plain).unwrap() {
+                self.plain.drain(..n);
+                return r;
+            }
+            assert!(alive.is_some(), "the receiver closed the connection without a reply");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("no reply");
+    }
+
+    fn request(&mut self, rig: &mut Rig, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
+        let b = self.request_bytes(method, path, headers, body);
+        self.send_bytes(&b);
+        let r = self.response(rig);
+        assert_eq!(r.header("CSeq"), Some(self.cseq.to_string().as_str()), "{method} {path}: CSeq echoed");
+        assert_eq!(r.header("Server"), Some("AirTunes/366.0"));
+        r
+    }
+
+    fn plist_request(&mut self, rig: &mut Rig, method: &str, path: &str, v: &Value) -> Response {
+        let body = bplist(v);
+        self.request(rig, method, path, &[("Content-Type", "application/x-apple-binary-plist")], &body)
+    }
+
+    /// Whether the receiver closed the connection (after it had the chance to).
+    fn closed(&mut self, rig: &mut Rig) -> bool {
+        for _ in 0..50 {
+            rig.pump(self.server_fd);
+            if self.read_some().is_none() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// Transient pair-setup (PIN 3939), then the encrypted channel.
+    fn pair(&mut self, rig: &mut Rig) {
+        let mut t = TransientSetup::new("3939");
+        let hdr = [("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "4")];
+        let r = self.request(rig, "POST", "/pair-setup", &hdr, &t.m1());
+        assert_eq!(r.status, 200);
+        let m3 = t.m3(&r.body).unwrap();
+        let r = self.request(rig, "POST", "/pair-setup", &hdr, &m3);
+        assert_eq!(r.status, 200);
+        let k = t.finish(&r.body).unwrap();
+        self.cipher = Some(HapChannel::client(&k, ChannelKind::Control));
+        self.shared = k;
+    }
+
+    fn setup_session(&mut self, rig: &mut Rig, group: &str) -> Value {
+        let tpi = dict(vec![("Addresses", Value::Array(vec![Value::String("127.0.0.1".into())])), ("ID", Value::String("x".into()))]);
+        let v = dict(vec![
+            ("timingProtocol", Value::String("PTP".into())),
+            ("groupUUID", Value::String(group.into())),
+            ("groupContainsGroupLeader", Value::Boolean(false)),
+            ("name", Value::String("Test iPhone".into())),
+            ("timingPeerInfo", tpi),
+        ]);
+        let r = self.plist_request(rig, "SETUP", "rtsp://127.0.0.1/1", &v);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("Content-Type"), Some("application/x-apple-binary-plist"));
+        plist::from_bytes::<Value>(&r.body).unwrap()
+    }
+
+    fn setup_stream(&mut self, rig: &mut Rig, stream: Value) -> Value {
+        let v = dict(vec![("streams", Value::Array(vec![stream]))]);
+        let r = self.plist_request(rig, "SETUP", "rtsp://127.0.0.1/1", &v);
+        assert_eq!(r.status, 200);
+        plist::from_bytes::<Value>(&r.body).unwrap()
+    }
+}
+
+fn buffered_stream() -> Value {
+    dict(vec![
+        ("type", uint(103)),
+        ("audioFormat", uint(0x40_0000)),
+        ("ct", uint(4)),
+        ("spf", uint(1024)),
+        ("sr", uint(44100)),
+        ("shk", Value::Data(vec![7; 32])),
+        ("controlPort", uint(6001)),
+    ])
+}
+
+fn txt_value(txt: &[String], key: &str) -> Option<String> {
+    txt.iter().find_map(|t| t.strip_prefix(&format!("{key}=")).map(str::to_string))
+}
+
+#[test]
+fn started_announces_and_keeps_its_identity() {
+    let rig = Rig::new(VolumeMode::Ignore);
+    let a: Vec<_> = rig.h.announces.iter().map(|(e, n, _)| (*e, n.clone())).collect();
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!(a[0], (0, "Kitchen".to_string()));
+    assert_eq!(a[1].0, 1);
+    assert!(a[1].1.ends_with("@Kitchen") && a[1].1.len() == 12 + 1 + 7, "{}", a[1].1);
+    let txt = &rig.h.announces[0].2;
+    assert_eq!(txt_value(txt, "flags").as_deref(), Some("0x4"));
+    assert_eq!(txt_value(txt, "features").as_deref(), Some("0x401C4A00,0x5C340"));
+    let id = rig.rx.device_id().unwrap().to_string();
+    assert_eq!(txt_value(txt, "deviceid"), Some(id.clone()));
+    assert!(rig.h.store.contains_key("identity"));
+    // a second start from the same storage is the same device
+    let mut h2 = Mock { start: Some(Instant::now()), store: rig.h.store.clone(), ..Mock::default() };
+    let mut rx2 = Receiver::new(cfg(VolumeMode::Ignore));
+    rx2.start(&mut h2);
+    assert_eq!(rx2.device_id(), Some(id.as_str()));
+    assert_eq!(h2.announces[0].2, rig.h.announces[0].2);
+    // the PTP ports and the realtime UDP ports are watched
+    assert_eq!(rig.h.ptp.len(), 2);
+    for (_, fd, _) in &rig.h.ptp {
+        assert!(rig.h.watched.contains(fd));
+    }
+    for (_, fd, _, _) in &rig.h.udp {
+        assert!(rig.h.watched.contains(fd));
+    }
+    assert!(rig.rx.next_wakeup_us().is_some());
+}
+
+#[test]
+fn answers_like_shairport_sync() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    let r = c.request(&mut rig, "OPTIONS", "*", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("Public"), Some("ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, FLUSHBUFFERED, TEARDOWN, OPTIONS, POST, GET, PUT"));
+
+    // GET /info: stage 2 (no body), stage 1 (a qualifier), and a plist without one (400)
+    let r = c.request(&mut rig, "GET", "/info", &[], &[]);
+    assert_eq!(r.status, 200);
+    let info = plist::from_bytes::<Value>(&r.body).unwrap();
+    assert_eq!(info.as_dictionary().unwrap().get("name").and_then(Value::as_string), Some("Kitchen"));
+    assert_eq!(get_u64(&info, "features"), Some(0x5_C340_401C_4A00), "shairport-sync 5.6.3 with metadata: bit 50");
+    assert_eq!(get_u64(&info, "statusFlags"), Some(4));
+    let sender = info.as_dictionary().unwrap().get("senderAddress").and_then(Value::as_string).unwrap();
+    assert!(sender.starts_with("127.0.0.1:"), "{sender}");
+    assert_eq!(info.as_dictionary().unwrap().get("initialVolume").and_then(Value::as_real), Some(-24.0));
+    let q = dict(vec![("qualifier", Value::Array(vec![Value::String("txtAirPlay".into())]))]);
+    assert_eq!(c.plist_request(&mut rig, "GET", "/info", &q).status, 200);
+    assert_eq!(c.plist_request(&mut rig, "GET", "/info", &dict(vec![])).status, 400);
+    assert_eq!(c.request(&mut rig, "GET", "/other", &[], &[]).status, 501);
+    assert_eq!(c.request(&mut rig, "ANNOUNCE", "rtsp://x/1", &[], &[]).status, 501);
+    assert_eq!(c.request(&mut rig, "SETRATE", "rtsp://x/1", &[], &[]).status, 501);
+    // SETUP without a plist, or streams before a session SETUP
+    assert_eq!(c.request(&mut rig, "SETUP", "rtsp://x/1", &[], &[]).status, 501);
+    let streams = dict(vec![("streams", Value::Array(vec![buffered_stream()]))]);
+    assert_eq!(c.plist_request(&mut rig, "SETUP", "rtsp://x/1", &streams).status, 501);
+    let ntp = dict(vec![("timingProtocol", Value::String("NTP".into()))]);
+    assert_eq!(c.plist_request(&mut rig, "SETUP", "rtsp://x/1", &ntp).status, 501);
+    // FLUSH from a connection that does not play: 451
+    assert_eq!(c.request(&mut rig, "FLUSH", "rtsp://x/1", &[("RTP-Info", "seq=1;rtptime=5")], &[]).status, 451);
+    let r = c.request(&mut rig, "RECORD", "rtsp://x/1", &[], &[]);
+    assert_eq!((r.status, r.header("Audio-Latency")), (200, Some("0")));
+    // the volume a sender is offered
+    let r = c.request(&mut rig, "GET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume\r\n");
+    assert_eq!(r.body, b"\r\nvolume: -24.000000\r\n");
+    // POSTs shairport-sync answers 200
+    for p in ["/feedback", "/command", "/audioMode", "/pair-pin-start", "/unknown"] {
+        let r = c.request(&mut rig, "POST", p, &[], &[]);
+        assert_eq!((r.status, r.body.len()), (200, 0), "{p}");
+    }
+    let mut fp = vec![0x46, 0x50, 0x4c, 0x59, 3, 1, 1, 0, 0, 0, 0, 4, 2, 0, 2, 0xbb];
+    let r = c.request(&mut rig, "POST", "/fp-setup", &[("Content-Type", "application/octet-stream")], &fp);
+    assert_eq!((r.status, r.body.len(), r.body.get(13).copied()), (200, 142, Some(2)));
+    fp[6] = 3;
+    fp.extend_from_slice(&[0x55; 20]);
+    let r = c.request(&mut rig, "POST", "/fp-setup", &[], &fp);
+    assert_eq!(&r.body[12..], &[0x55; 20]);
+    // a pair-verify that is not one: 470
+    assert_eq!(c.request(&mut rig, "POST", "/pair-verify", &[], &[1, 2, 3]).status, 470);
+
+    // two requests in one write: two replies, in order
+    let mut two = c.request_bytes("OPTIONS", "*", &[], &[]);
+    two.extend(c.request_bytes("GET_PARAMETER", "rtsp://x/1", &[], b"volume\r\n"));
+    c.send_bytes(&two);
+    let r1 = c.response(&mut rig);
+    let r2 = c.response(&mut rig);
+    assert_eq!(r1.header("CSeq"), Some((c.cseq - 1).to_string().as_str()));
+    assert_eq!(r2.header("CSeq"), Some(c.cseq.to_string().as_str()));
+    assert!(r2.body.starts_with(b"\r\nvolume:"));
+
+    // something that is not RTSP: 400, then the connection closes
+    c.send_bytes(b"\x00\x01garbage\r\n\r\n");
+    let r = c.response(&mut rig);
+    assert_eq!(r.status, 400);
+    assert!(c.closed(&mut rig));
+}
+
+#[test]
+fn pairing_then_encryption_then_a_forged_frame_closes() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    // the M1 of a pair-setup that has been started: out of order is 470
+    let r = c.request(&mut rig, "POST", "/pair-setup", &[], &[6, 1, 3]);
+    assert_eq!(r.status, 470);
+    c.pair(&mut rig);
+    assert_eq!(c.shared.len(), 64);
+    // encrypted both ways now
+    let r = c.request(&mut rig, "OPTIONS", "*", &[], &[]);
+    assert_eq!(r.status, 200);
+    let r = c.request(&mut rig, "GET", "/info", &[], &[]);
+    assert_eq!(r.status, 200);
+    // a frame that does not decipher: closed
+    c.sock.set_nonblocking(false).unwrap();
+    c.sock.write_all(&[10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    c.sock.set_nonblocking(true).unwrap();
+    assert!(c.closed(&mut rig));
+}
+
+#[test]
+fn a_stream_setup_takes_over_and_the_txt_follows() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let (ctl_port, data_port) = (rig.fd_of_udp(1).1, LISTEN_BASE + 2);
+    let mut a = rig.client();
+    a.pair(&mut rig);
+    let s1 = a.setup_session(&mut rig, "11111111-2222-3333-4444-555555555555");
+    assert_eq!(get_u64(&s1, "eventPort"), Some(u64::from(LISTEN_BASE + 1)));
+    assert_eq!(get_u64(&s1, "timingPort"), Some(0));
+    let tpi = s1.as_dictionary().unwrap().get("timingPeerInfo").and_then(Value::as_dictionary).unwrap();
+    assert_eq!(tpi.get("ID").and_then(Value::as_string), Some("127.0.0.1"));
+    assert!(!rig.rx.session_active(), "the first SETUP does not take the play lock");
+    let s2 = a.setup_stream(&mut rig, buffered_stream());
+    let st = &s2.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(get_u64(st, "type"), Some(103));
+    assert_eq!(get_u64(st, "dataPort"), Some(u64::from(data_port)));
+    assert_eq!(get_u64(st, "audioBufferSize"), Some(8 * 1024 * 1024));
+    assert_eq!(get_u64(st, "controlPort"), Some(u64::from(ctl_port)));
+    assert!(rig.rx.session_active());
+    assert_eq!(rig.h.music_opens, vec![(44100, 2)]);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Playing));
+    assert_eq!(rig.h.music_states.last().map(|s| s.2.as_str()), Some("Test iPhone"));
+    // the TXT now says a session is active, in the sender's group
+    let last = rig.h.announces.iter().rev().find(|a| a.0 == 0).unwrap();
+    assert_eq!(txt_value(&last.2, "flags").as_deref(), Some("0x20004"));
+    assert_eq!(txt_value(&last.2, "gid").as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    let raop = rig.h.announces.iter().rev().find(|a| a.0 == 1).unwrap();
+    assert_eq!(txt_value(&raop.2, "sf").as_deref(), Some("0x20004"));
+    // the output takes silence until there is something to play
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    let mut got = vec![0u8; 1 << 20];
+    let n = rig.h.music.as_mut().unwrap().read(&mut got).unwrap();
+    assert!(n >= 3528 && n.is_multiple_of(4), "{n} bytes");
+    assert!(got[..n].iter().all(|&b| b == 0));
+
+    // a second sender takes over: the first one's connection closes
+    let mut b = rig.client();
+    b.pair(&mut rig);
+    b.setup_session(&mut rig, "66666666-2222-3333-4444-555555555555");
+    b.setup_stream(&mut rig, buffered_stream());
+    assert!(a.closed(&mut rig), "the first sender's connection was closed");
+    assert_eq!(rig.h.music_opens.len(), 2);
+    assert!(rig.h.logs.iter().any(|l| l.contains("taken over")));
+
+    // a stream TEARDOWN keeps the session; the output plays silence a little longer (for a next stream of the same
+    // format to go on in it), then closes; the session TEARDOWN closes the connection
+    let td = dict(vec![("streams", Value::Array(vec![dict(vec![("type", uint(103))])]))]);
+    assert_eq!(b.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &td).status, 200);
+    assert!(rig.rx.session_active());
+    assert_eq!(rig.h.music_closes, 1);
+    rig.advance(6_000_000);
+    assert_eq!(rig.h.music_closes, 2);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Stopped));
+    // no plist: nothing happens
+    assert_eq!(b.request(&mut rig, "TEARDOWN", "rtsp://x/1", &[], &[]).status, 200);
+    assert!(rig.rx.session_active());
+    let r = b.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![]));
+    assert_eq!((r.status, r.header("Connection")), (200, Some("close")));
+    assert!(b.closed(&mut rig));
+    assert!(!rig.rx.session_active());
+    // the TXT goes back (ANNOUNCE is held to five at once, then one every 10 s: it may take a while)
+    for _ in 0..30 {
+        rig.advance(1_000_000);
+    }
+    let last = rig.h.announces.iter().rev().find(|a| a.0 == 0).unwrap();
+    assert_eq!(txt_value(&last.2, "flags").as_deref(), Some("0x4"));
+    assert_eq!(txt_value(&last.2, "gid"), txt_value(&last.2, "pi"));
+    // never more than five in any ten seconds' window after the start
+    assert!(rig.h.announces.len() <= 2 + 5 + 3, "{} announces", rig.h.announces.len());
+}
+
+#[test]
+fn device_volume_follows_the_sender_within_hassmics_rates() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.rx.volume(&mut rig.h, 30);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    // the device's volume is what a sender is offered
+    let r = c.request(&mut rig, "GET_PARAMETER", "rtsp://x/1", &[], b"volume\r\n");
+    assert_eq!(r.body, b"\r\nvolume: -21.000000\r\n");
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let set = |c: &mut Client, rig: &mut Rig, db: &str| {
+        let r = c.request(rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], format!("volume: {db}\r\n").as_bytes());
+        assert_eq!(r.status, 200);
+    };
+    set(&mut c, &mut rig, "-15.000000");
+    assert_eq!(rig.h.volumes, vec![50]);
+    // a slider dragged: many changes in a burst, few VOLUME_SETs, the last one wins
+    for i in 0..20 {
+        set(&mut c, &mut rig, &format!("{:.6}", -15.0 + f64::from(i) * 0.5));
+    }
+    assert!(rig.h.volumes.len() <= 4, "{:?}", rig.h.volumes);
+    for _ in 0..20 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes.last(), Some(&82), "{:?}", rig.h.volumes);
+    // mute
+    set(&mut c, &mut rig, "-144.000000");
+    for _ in 0..10 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes.last(), Some(&0));
+    // the device's own volume is what GET_PARAMETER says now
+    rig.rx.volume(&mut rig.h, 100);
+    let r = c.request(&mut rig, "GET_PARAMETER", "rtsp://x/1", &[], b"volume\r\n");
+    assert_eq!(r.body, b"\r\nvolume: 0.000000\r\n");
+}
+
+#[test]
+fn ignore_and_software_modes_leave_the_device_volume() {
+    for mode in [VolumeMode::Ignore, VolumeMode::Software] {
+        let mut rig = Rig::new(mode);
+        let mut c = rig.client();
+        c.setup_session(&mut rig, "g");
+        c.setup_stream(&mut rig, buffered_stream());
+        let r = c.request(&mut rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume: -15.000000\r\n");
+        assert_eq!(r.status, 200);
+        rig.advance(1_000_000);
+        assert!(rig.h.volumes.is_empty());
+        let r = c.request(&mut rig, "GET_PARAMETER", "rtsp://x/1", &[], b"volume\r\n");
+        assert_eq!(r.body, b"\r\nvolume: -15.000000\r\n");
+    }
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.into())
+}
+
+/// A `POST /command` now-playing body as iOS sends it (feature bit 50): KEYS under params.params, named without
+/// their `kMRMediaRemoteNowPlayingInfo` prefix.
+fn npi_body(policy: &str, keys: &[(&str, Value)]) -> Vec<u8> {
+    let inner: Vec<(String, Value)> = keys.iter().map(|(k, v)| (format!("kMRMediaRemoteNowPlayingInfo{k}"), v.clone())).collect();
+    let mut d = Dictionary::new();
+    for (k, v) in inner {
+        d.insert(k, v);
+    }
+    bplist(&dict(vec![
+        ("type", s("updateMRNowPlayingInfo")),
+        ("params", dict(vec![("type", s("npi-text")), ("mergePolicy", s(policy)), ("params", Value::Dictionary(d))])),
+    ]))
+}
+
+/// The title and artist of the last MUSIC_STATE.
+fn shown(rig: &Rig) -> (String, String) {
+    rig.h.music_states.last().map(|s| (s.1.clone(), s.2.clone())).unwrap_or_default()
+}
+
+fn command(c: &mut Client, rig: &mut Rig, body: &[u8]) -> u16 {
+    c.request(rig, "POST", "/command", &[("Content-Type", "application/x-apple-binary-plist")], body).status
+}
+
+#[test]
+fn now_playing_from_post_command_shows_the_principals_track() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.h.tracing = true;
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    // what iOS sends before the stream's SETUP: the commands it takes, then what plays (with its cover art)
+    let cmds = bplist(&dict(vec![("type", s("updateMRSupportedCommands")), ("params", dict(vec![("mrSupportedCommandsFromSender", Value::Array(vec![]))]))]));
+    assert_eq!(command(&mut c, &mut rig, &cmds), 200);
+    let first = npi_body(
+        "replace",
+        &[("Title", s("Song One")), ("Artist", s("Artist One")), ("Album", s("Album")), ("UniqueIdentifier", uint(11)), ("ArtworkData", Value::Data(vec![0xFF; 200_000]))],
+    );
+    assert_eq!(command(&mut c, &mut rig, &first), 200);
+    assert!(rig.h.music_states.is_empty(), "nothing plays yet");
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Playing));
+    assert_eq!(shown(&rig), ("Song One".into(), "Artist One".into()), "the track said before the stream's SETUP");
+    // a merge with only the position keeps it (no MUSIC_STATE for nothing new)
+    let n = rig.h.music_states.len();
+    assert_eq!(command(&mut c, &mut rig, &npi_body("merge", &[("ElapsedTime", Value::Real(4.0)), ("UniqueIdentifier", uint(11))])), 200);
+    assert_eq!(rig.h.music_states.len(), n);
+    // the next track
+    assert_eq!(command(&mut c, &mut rig, &npi_body("replace", &[("Title", s("Song Two")), ("Artist", s("Artist Two")), ("UniqueIdentifier", uint(12))])), 200);
+    assert_eq!(shown(&rig), ("Song Two".into(), "Artist Two".into()));
+    // a merge naming another track starts over: never the old title with the new track
+    assert_eq!(command(&mut c, &mut rig, &npi_body("merge", &[("UniqueIdentifier", uint(13)), ("Artist", s("Artist Three"))])), 200);
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Artist Three".into()));
+    // other commands, garbage, /audioMode: 200, nothing changes
+    let state = bplist(&dict(vec![("type", s("updateMRPlaybackState")), ("params", dict(vec![("mrPlaybackState", uint(2))]))]));
+    let n = rig.h.music_states.len();
+    assert_eq!(command(&mut c, &mut rig, &state), 200);
+    assert_eq!(command(&mut c, &mut rig, b"bplist00 not really"), 200);
+    assert_eq!(c.request(&mut rig, "POST", "/audioMode", &[("Content-Type", "application/x-apple-binary-plist")], &bplist(&dict(vec![("audioMode", s("default"))]))).status, 200);
+    assert_eq!(rig.h.music_states.len(), n);
+
+    // another sender's connection (another address) says something else: not shown (it does not play)
+    let mut other = rig.client_at(Ipv4Addr::new(192, 0, 2, 7));
+    other.pair(&mut rig);
+    other.setup_session(&mut rig, "h");
+    assert_eq!(command(&mut other, &mut rig, &npi_body("replace", &[("Title", s("Not Playing"))])), 200);
+    assert_eq!(shown(&rig).1, "Artist Three");
+    // ... until it takes over: then its track shows
+    other.setup_stream(&mut rig, buffered_stream());
+    assert!(c.closed(&mut rig));
+    assert_eq!(rig.h.music_states.iter().rev().find(|s| s.0 == MusicState::Playing).map(|s| s.1.as_str()), Some("Not Playing"));
+
+    // the trace: one line a request, the keys and the cover art's size, never a value but `type`
+    let t: Vec<&String> = rig.h.traces.iter().filter(|t| t.contains("POST /command")).collect();
+    assert!(t.len() >= 8, "{t:?}");
+    let replace = t.iter().find(|l| l.contains("artwork 200000 B")).expect("the first now-playing line");
+    assert!(replace.contains("type=updateMRNowPlayingInfo npi-text replace [Title,Artist,Album,UniqueIdentifier,ArtworkData]"), "{replace}");
+    assert!(replace.ends_with("-> 200 - 0"), "{replace}");
+    assert!(rig.h.traces.iter().all(|l| !l.contains("Song One") && !l.contains("Artist One")), "no metadata values");
+    let pair = rig.h.traces.iter().find(|l| l.contains("POST /pair-setup")).expect("pairing traced");
+    assert!(pair.contains(" plain ") && !pair.contains('{'), "no pairing body: {pair}");
+    assert!(rig.h.traces.iter().any(|l| l.contains(" open")) && rig.h.traces.iter().any(|l| l.contains(" closed (")));
+    // the session ends: nothing is said to play any more
+    let r = other.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![]));
+    assert_eq!(r.status, 200);
+    assert!(other.closed(&mut rig));
+    let mut third = rig.client();
+    third.setup_session(&mut rig, "k");
+    third.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Test iPhone".into()));
+}
+
+#[test]
+fn now_playing_on_the_senders_remote_control_connection_is_shown() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    // one sender: its PTP connection plays, its remote-control-only connection carries the now-playing info
+    // (shairport-sync keeps one store for every connection, metadata_hub_handle_command_plist.c:74-125)
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    pc.setup_session(&mut rig, "g");
+    pc.setup_stream(&mut rig, buffered_stream());
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    let v = dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))]);
+    assert_eq!(rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &v).status, 200);
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Test iPhone".into()));
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Song RC")), ("Artist", s("Artist RC")), ("UniqueIdentifier", uint(5))])), 200);
+    assert_eq!(shown(&rig), ("Song RC".into(), "Artist RC".into()), "from the sender that plays, whichever connection");
+    // one store: a merge on the PTP connection keeps the title said on the other
+    assert_eq!(command(&mut pc, &mut rig, &npi_body("merge", &[("Artist", s("Artist PTP"))])), 200);
+    assert_eq!(shown(&rig), ("Song RC".into(), "Artist PTP".into()));
+    // another sender (another address) never changes it, on any connection
+    let mut other = rig.client_at(Ipv4Addr::new(192, 0, 2, 7));
+    other.pair(&mut rig);
+    assert_eq!(other.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &v).status, 200);
+    let n = rig.h.music_states.len();
+    assert_eq!(command(&mut other, &mut rig, &npi_body("replace", &[("Title", s("Not Playing"))])), 200);
+    assert_eq!(rig.h.music_states.len(), n);
+    assert_eq!(shown(&rig), ("Song RC".into(), "Artist PTP".into()));
+}
+
+#[test]
+fn now_playing_said_on_the_remote_control_connection_before_play_is_shown_when_it_plays() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let rc_setup = dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))]);
+    // the sender's remote-control connection says what plays before its PTP connection plays
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    pc.setup_session(&mut rig, "g");
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    assert_eq!(rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &rc_setup).status, 200);
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Said Early")), ("Artist", s("RC"))])), 200);
+    // another sender's, newer, is never taken
+    let mut other = rig.client_at(Ipv4Addr::new(192, 0, 2, 7));
+    other.pair(&mut rig);
+    assert_eq!(other.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &rc_setup).status, 200);
+    assert_eq!(command(&mut other, &mut rig, &npi_body("replace", &[("Title", s("Not Mine"))])), 200);
+    pc.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(shown(&rig), ("Said Early".into(), "RC".into()), "carried over from the sender's other connection");
+    // the store goes on from there: a merge on the PTP connection keeps the title
+    assert_eq!(command(&mut pc, &mut rig, &npi_body("merge", &[("Artist", s("PTP"))])), 200);
+    assert_eq!(shown(&rig), ("Said Early".into(), "PTP".into()));
+
+    // a connection's own, newer than its remote-control connection's, is what it starts with
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    assert_eq!(rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &rc_setup).status, 200);
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Older")), ("Artist", s("RC"))])), 200);
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    pc.setup_session(&mut rig, "g");
+    assert_eq!(command(&mut pc, &mut rig, &npi_body("replace", &[("Title", s("Newer")), ("Artist", s("PTP"))])), 200);
+    pc.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(shown(&rig), ("Newer".into(), "PTP".into()));
+}
+
+#[test]
+fn a_new_principal_of_the_same_sender_keeps_the_merged_now_playing() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let rc_setup = dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))]);
+    // the sender's PTP connection says the track and artist, its remote-control connection (accepted after) merges
+    // a new title: both connections then hold an update of the same age
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    pc.setup_session(&mut rig, "g");
+    pc.setup_stream(&mut rig, buffered_stream());
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    assert_eq!(rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &rc_setup).status, 200);
+    assert_eq!(command(&mut pc, &mut rig, &npi_body("replace", &[("Title", s("A")), ("Artist", s("X"))])), 200);
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("merge", &[("Title", s("A2"))])), 200);
+    assert_eq!(shown(&rig), ("A2".into(), "X".into()));
+    // a new connection of the same sender takes over while the old one is still open: the merged store goes on,
+    // never the remote-control connection's part of it
+    let mut n = rig.client();
+    n.pair(&mut rig);
+    n.setup_session(&mut rig, "g");
+    n.setup_stream(&mut rig, buffered_stream());
+    assert!(pc.closed(&mut rig));
+    assert_eq!(shown(&rig), ("A2".into(), "X".into()), "the artist said on the PTP connection is kept");
+}
+
+#[test]
+fn now_playing_of_an_ended_session_is_not_shown_for_the_next() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let rc_setup = dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))]);
+    // the sender plays; its long-lived remote-control connection says what plays
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    pc.setup_session(&mut rig, "g");
+    pc.setup_stream(&mut rig, buffered_stream());
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    assert_eq!(rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &rc_setup).status, 200);
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Song A")), ("Artist", s("X"))])), 200);
+    assert_eq!(shown(&rig), ("Song A".into(), "X".into()));
+    // the session ends; the remote-control connection stays open
+    assert_eq!(pc.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![])).status, 200);
+    assert!(pc.closed(&mut rig));
+    // a later session of the same sender that says nothing (yet): the fallback, never the earlier session's track
+    let mut n = rig.client();
+    n.pair(&mut rig);
+    n.setup_session(&mut rig, "g");
+    n.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Test iPhone".into()));
+    // what the remote-control connection says from now on is shown, and carried as before
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Song B")), ("Artist", s("Y"))])), 200);
+    assert_eq!(shown(&rig), ("Song B".into(), "Y".into()));
+    // said on the remote-control connection between the sessions: still carried into the next
+    assert_eq!(n.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![])).status, 200);
+    assert!(n.closed(&mut rig));
+    assert_eq!(command(&mut rc, &mut rig, &npi_body("replace", &[("Title", s("Song C")), ("Artist", s("Z"))])), 200);
+    let mut m = rig.client();
+    m.pair(&mut rig);
+    m.setup_session(&mut rig, "g");
+    m.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(shown(&rig), ("Song C".into(), "Z".into()));
+}
+
+#[test]
+fn a_body_too_large_to_keep_is_skipped_and_the_session_goes_on() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.h.tracing = true;
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(command(&mut c, &mut rig, &npi_body("replace", &[("Title", s("Kept")), ("Artist", s("Who"))])), 200);
+    // a now-playing plist whose cover art is past 1 MiB, then a request right behind it (pipelined)
+    let big = npi_body("replace", &[("Title", s("Too Big")), ("ArtworkData", Value::Data(vec![0xFF; 1_300_000]))]);
+    let mut bytes = c.request_bytes("POST", "/command", &[("Content-Type", "application/x-apple-binary-plist")], &big);
+    let big_cseq = c.cseq;
+    bytes.extend(c.request_bytes("GET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume\r\n"));
+    let next_cseq = c.cseq;
+    let wire = c.cipher.as_mut().unwrap().encrypt(&bytes).unwrap();
+    assert!(feed(&mut rig, &mut c, &wire), "the connection stays");
+    let r = c.response(&mut rig);
+    assert_eq!((r.status, r.header("CSeq")), (200, Some(big_cseq.to_string().as_str())), "POST answered 200 as shairport-sync does");
+    let r = c.response(&mut rig);
+    assert_eq!((r.status, r.header("CSeq")), (200, Some(next_cseq.to_string().as_str())), "and the next request in order");
+    assert!(r.body.starts_with(b"\r\nvolume: "));
+    assert!(rig.rx.session_active());
+    // what it said is not read, and the track said before is not shown for it (shairport-sync starts over on the
+    // "replace" it reads): the fallback, never the previous track's title
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Test iPhone".into()), "the previous track is not shown for the new one");
+    // a merge with only the position keeps the fallback; the next update with a title shows it
+    assert_eq!(command(&mut c, &mut rig, &npi_body("merge", &[("ElapsedTime", Value::Real(4.0))])), 200);
+    assert_eq!(shown(&rig), ("AirPlay".into(), "Test iPhone".into()));
+    assert_eq!(command(&mut c, &mut rig, &npi_body("merge", &[("Title", s("Too Big")), ("Artist", s("Who"))])), 200);
+    assert_eq!(shown(&rig), ("Too Big".into(), "Who".into()));
+    assert!(rig.h.logs.iter().any(|l| l.contains("not read")), "{:?}", rig.h.logs);
+    assert!(rig.h.traces.iter().any(|l| l.contains("POST /command bplist") && l.contains("not read") && l.ends_with("-> 200 - 0")), "{:?}", rig.h.traces);
+    // another sender's /command that large drops nothing of what the principal's sender said
+    let mut o = rig.client_at(Ipv4Addr::new(192, 0, 2, 9));
+    o.pair(&mut rig);
+    let bytes = o.request_bytes("POST", "/command", &[("Content-Type", "application/x-apple-binary-plist")], &big);
+    let wire = o.cipher.as_mut().unwrap().encrypt(&bytes).unwrap();
+    assert!(feed(&mut rig, &mut o, &wire));
+    assert_eq!(o.response(&mut rig).status, 200);
+    assert_eq!(shown(&rig), ("Too Big".into(), "Who".into()), "another sender's oversized update");
+    // a GET that large: 413, and the connection still goes on
+    let mut bytes = c.request_bytes("GET", "/info", &[], &vec![0u8; 1_100_000]);
+    let get_cseq = c.cseq;
+    bytes.extend(c.request_bytes("OPTIONS", "*", &[], &[]));
+    let wire = c.cipher.as_mut().unwrap().encrypt(&bytes).unwrap();
+    assert!(feed(&mut rig, &mut c, &wire));
+    let r = c.response(&mut rig);
+    assert_eq!((r.status, r.header("CSeq")), (413, Some(get_cseq.to_string().as_str())));
+    assert_eq!(c.response(&mut rig).status, 200);
+    assert!(rig.rx.session_active());
+    // before pairing such a head is refused (400) and the connection closes
+    let mut u = rig.client();
+    u.send_bytes(format!("POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", 2_000_000).as_bytes());
+    assert_eq!(u.response(&mut rig).status, 400);
+    assert!(u.closed(&mut rig));
+    // past the most that is skipped: 400, closed
+    let mut d = rig.client();
+    d.pair(&mut rig);
+    d.send_bytes(format!("POST /command RTSP/1.0\r\nCSeq: 9\r\nContent-Length: {}\r\n\r\n", 64 * 1024 * 1024 + 1).as_bytes());
+    assert_eq!(d.response(&mut rig).status, 400);
+    assert!(d.closed(&mut rig));
+}
+
+#[test]
+fn a_volume_that_does_not_read_leaves_the_volume() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let set = |c: &mut Client, rig: &mut Rig, body: &[u8]| c.request(rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], body).status;
+    assert_eq!(set(&mut c, &mut rig, b"volume: -15.000000\r\n"), 200);
+    assert_eq!(rig.h.volumes, vec![50]);
+    // shairport-sync's atof would make these 0 dB, full volume: here they change nothing (and are still 200)
+    for bad in [&b"volume: loud\r\n"[..], b"volume: nan\r\n", b"volume: \r\n", b"volume: inf\r\n"] {
+        assert_eq!(set(&mut c, &mut rig, bad), 200);
+    }
+    for _ in 0..10 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes, vec![50]);
+    let r = c.request(&mut rig, "GET_PARAMETER", "rtsp://x/1", &[], b"volume\r\n");
+    assert_eq!(r.body, b"\r\nvolume: -15.000000\r\n");
+}
+
+fn dmap_item(tag: &[u8; 4], v: &[u8]) -> Vec<u8> {
+    let mut o = tag.to_vec();
+    o.extend_from_slice(&(v.len() as u32).to_be_bytes());
+    o.extend_from_slice(v);
+    o
+}
+
+#[test]
+fn metadata_and_music_commands() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    // the event connection, as the sender opens it right after the SETUP reply
+    let (mut ev, ev_fd) = rig.connect(1);
+    assert!(rig.h.watched.contains(&ev_fd));
+    let mut ev_cipher = HapChannel::client(&c.shared, ChannelKind::Events);
+    let mut ev_raw = Vec::new();
+    let mut ev_plain = Vec::new();
+    let mut ev_read = |ev: &mut TcpStream, ev_cipher: &mut HapChannel| {
+        let mut buf = [0u8; 65536];
+        for _ in 0..50 {
+            match ev.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => ev_raw.extend_from_slice(&buf[..n]),
+                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+            let p = ev_cipher.decrypt(&mut ev_raw).unwrap();
+            ev_plain.extend_from_slice(&p);
+            if let Ok(Some((req, n))) = parse_request(&ev_plain) {
+                ev_plain.drain(..n);
+                return Some(req);
+            }
+        }
+        None
+    };
+    let upd = ev_read(&mut ev, &mut ev_cipher).expect("updateInfo on the event connection");
+    assert_eq!((upd.method.as_str(), upd.path.as_str()), ("POST", "/command"));
+    let v = plist::from_bytes::<Value>(&upd.body).unwrap();
+    assert_eq!(v.as_dictionary().unwrap().get("type").and_then(Value::as_string), Some("updateInfo"));
+
+    c.setup_stream(&mut rig, buffered_stream());
+    // DMAP metadata names the track
+    let mut inner = dmap_item(b"minm", b"Song Title");
+    inner.extend(dmap_item(b"asar", b"An Artist"));
+    let body = dmap_item(b"mlit", &inner);
+    let r = c.request(&mut rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "application/x-dmap-tagged")], &body);
+    assert_eq!(r.status, 200);
+    let last = rig.h.music_states.last().unwrap().clone();
+    assert_eq!(last, (MusicState::Playing, "Song Title".to_string(), "An Artist".to_string()));
+
+    // the Echo's button: paused here, and asked of the sender
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Pause);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Paused));
+    let cmd = ev_read(&mut ev, &mut ev_cipher).expect("a MediaRemote command");
+    let v = plist::from_bytes::<Value>(&cmd.body).unwrap();
+    assert_eq!(v.as_dictionary().unwrap().get("type").and_then(Value::as_string), Some("sendMediaRemoteCommand"));
+    assert_eq!(get_u64(&v, "modernMediaRemoteCommand"), Some(1));
+    // nothing is written while paused
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    let mut got = vec![0u8; 1 << 16];
+    assert!(rig.h.music.as_mut().unwrap().read(&mut got).is_err(), "nothing written while paused");
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Resume);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Playing));
+    let cmd = ev_read(&mut ev, &mut ev_cipher).expect("play");
+    assert_eq!(get_u64(&plist::from_bytes::<Value>(&cmd.body).unwrap(), "modernMediaRemoteCommand"), Some(0));
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Next);
+    let cmd = ev_read(&mut ev, &mut ev_cipher).expect("next");
+    assert_eq!(get_u64(&plist::from_bytes::<Value>(&cmd.body).unwrap(), "modernMediaRemoteCommand"), Some(4));
+
+    // the sender pauses: PAUSED; plays again: PLAYING
+    let r = c.plist_request(&mut rig, "SETRATEANCHORTIME", "rtsp://x/1", &dict(vec![("rate", uint(0))]));
+    assert_eq!(r.status, 200);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Paused));
+    let anchor = dict(vec![
+        ("networkTimeSecs", uint(1000)),
+        ("networkTimeFrac", uint(1 << 63)),
+        ("networkTimeTimelineID", uint(0xFEDC_BA98_7654_3210)),
+        ("rtpTime", uint(12345)),
+        ("rate", uint(1)),
+    ]);
+    assert_eq!(c.plist_request(&mut rig, "SETRATEANCHORTIME", "rtsp://x/1", &anchor).status, 200);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Playing));
+    assert!(rig.h.logs.iter().any(|l| l.contains("play (rtp 12345 at 1000.500000000 on fedcba9876543210")), "{:?}", rig.h.logs);
+    let fb = c.request(&mut rig, "POST", "/feedback", &[], &[]);
+    let v = plist::from_bytes::<Value>(&fb.body).unwrap();
+    let st = &v.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!((get_u64(st, "type"), st.as_dictionary().unwrap().get("sr").and_then(Value::as_real)), (Some(103), Some(44100.0)));
+    // FLUSHBUFFERED, both kinds
+    let f = dict(vec![("flushUntilSeq", uint(100)), ("flushUntilTS", uint(50000))]);
+    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
+    let f = dict(vec![("flushFromSeq", uint(90)), ("flushFromTS", uint(40000)), ("flushUntilSeq", uint(100)), ("flushUntilTS", uint(50000))]);
+    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
+
+    // STOP: asked of the sender, and the session ends here
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Stop);
+    assert!(!rig.rx.session_active());
+    assert!(c.closed(&mut rig));
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Stopped));
+    assert!(rig.h.music.is_none());
+}
+
+fn sealed_rtp(key: &[u8; 32], seq: u16, ts: u32, payload: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 12];
+    h[0] = 0x80;
+    h[1] = 0x60;
+    h[2..4].copy_from_slice(&seq.to_be_bytes());
+    h[4..8].copy_from_slice(&ts.to_be_bytes());
+    h[8..12].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    ap_audio::seal(key, &h, payload, u64::from(seq).to_le_bytes())
+}
+
+#[test]
+fn realtime_stream_anchors_and_asks_for_what_went_missing() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let (data_fd, data_port) = rig.fd_of_udp(0);
+    let (ctl_fd, ctl_port) = rig.fd_of_udp(1);
+    let sender_ctl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sender_ctl_port = sender_ctl.local_addr().unwrap().port();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    let key = [3u8; 32];
+    let st = dict(vec![
+        ("type", uint(96)),
+        ("ct", uint(2)),
+        ("sr", uint(44100)),
+        ("spf", uint(352)),
+        ("shk", Value::Data(key.to_vec())),
+        ("controlPort", uint(u64::from(sender_ctl_port))),
+    ]);
+    let s2 = c.setup_stream(&mut rig, st);
+    let st = &s2.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(get_u64(st, "type"), Some(96));
+    assert_eq!(get_u64(st, "dataPort"), Some(u64::from(data_port)));
+    assert_eq!(get_u64(st, "controlPort"), Some(u64::from(ctl_port)));
+    assert_eq!(rig.h.music_opens, vec![(44100, 2)]);
+
+    // a sync packet (0xD7) on our control port: the anchor (not playable yet: no PTP master here)
+    let mut sync = vec![0x90, 0xD7, 0, 4];
+    sync.extend_from_slice(&88200u32.to_be_bytes());
+    sync.extend_from_slice(&5_000_000_000u64.to_be_bytes());
+    sync.extend_from_slice(&(88200u32 + 77175).to_be_bytes());
+    sync.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+    sender_ctl.send_to(&sync, (Ipv4Addr::LOCALHOST, ctl_port)).unwrap();
+    // audio packets with a gap: 10, then 14 (11..13 missing). The payload is not ALAC: decode errors, no panic
+    let data_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    for seq in [10u16, 14] {
+        let p = sealed_rtp(&key, seq, u32::from(seq) * 352, &[0xAB; 64]);
+        data_sender.send_to(&p, (Ipv4Addr::LOCALHOST, data_port)).unwrap();
+    }
+    // a datagram that is not one of ours
+    data_sender.send_to(&[1, 2, 3], (Ipv4Addr::LOCALHOST, data_port)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    rig.pump(ctl_fd);
+    rig.pump(data_fd);
+    let resend: Vec<_> = rig.h.udp_sent.iter().filter(|s| s.2 == sender_ctl_port).collect();
+    assert_eq!(resend.len(), 1, "{:?}", rig.h.udp_sent);
+    let (handle, to, _, req) = resend[0];
+    assert_eq!((*handle, *to), (2, Ipv4Addr::LOCALHOST), "from the control port's handle");
+    assert_eq!(&req[..2], &[0x80, 0xD5]);
+    assert_eq!(&req[4..8], &[0, 11, 0, 3], "first 11, count 3");
+    // and the output runs (silence: no clock)
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    let mut got = vec![0u8; 1 << 20];
+    assert!(rig.h.music.as_mut().unwrap().read(&mut got).unwrap() > 0);
+}
+
+#[test]
+fn stop_closes_everything() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rig.rx.stop(&mut rig.h);
+    assert!(rig.h.watched.is_empty(), "{:?}", rig.h.watched);
+    assert_eq!(rig.h.withdrawn, vec![0, 1]);
+    assert!(rig.h.music.is_none());
+    assert!(rig.rx.next_wakeup_us().is_none());
+    assert!(c.closed(&mut rig));
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+    fn mutate(&mut self, seed: &[u8]) -> Vec<u8> {
+        let mut b = seed.to_vec();
+        match self.below(4) {
+            0 => b.truncate(self.below(b.len() + 1)),
+            1 => {
+                for _ in 0..=self.below(8) {
+                    let i = self.below(b.len());
+                    if let Some(x) = b.get_mut(i) {
+                        *x ^= 1 << self.below(8);
+                    }
+                }
+            }
+            2 => {
+                let i = self.below(b.len() + 1);
+                let k = self.below(40);
+                let extra = self.bytes(k);
+                b.splice(i..i, extra);
+            }
+            _ => {
+                let i = self.below(b.len());
+                if let Some(x) = b.get_mut(i) {
+                    *x = self.next() as u8;
+                }
+            }
+        }
+        b
+    }
+}
+
+/// Write WIRE (already enciphered) as the receiver takes it, reading what comes back; false once the connection
+/// closed.
+fn feed(rig: &mut Rig, c: &mut Client, wire: &[u8]) -> bool {
+    let mut at = 0;
+    for _ in 0..100_000 {
+        if at >= wire.len() {
+            break;
+        }
+        match c.sock.write(&wire[at..]) {
+            Ok(n) => at += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                rig.pump(c.server_fd);
+                if c.read_some().is_none() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    for _ in 0..3 {
+        rig.pump(c.server_fd);
+    }
+    c.read_some().is_some()
+}
+
+/// Send something, let the receiver read it, take whatever comes back; false once the connection closed.
+fn poke(rig: &mut Rig, c: &mut Client, bytes: &[u8]) -> bool {
+    if c.sock.set_nonblocking(false).is_err() || c.sock.write_all(bytes).is_err() {
+        return false;
+    }
+    let _ = c.sock.set_nonblocking(true);
+    for _ in 0..3 {
+        rig.pump(c.server_fd);
+        let mut buf = [0u8; 65536];
+        match c.sock.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn hostile_input_never_panics() {
+    let mut rig = Rig::new(VolumeMode::Software);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let tpi = dict(vec![("Addresses", Value::Array(vec![Value::String("127.0.0.1".into())])), ("ID", Value::String("x".into()))]);
+    let seeds: Vec<Vec<u8>> = vec![
+        bplist(&dict(vec![("timingProtocol", Value::String("PTP".into())), ("groupUUID", Value::String("g".into())), ("timingPeerInfo", tpi)])),
+        bplist(&dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))])),
+        bplist(&dict(vec![("streams", Value::Array(vec![buffered_stream()]))])),
+        bplist(&dict(vec![(
+            "streams",
+            Value::Array(vec![dict(vec![("type", uint(96)), ("ct", uint(2)), ("sr", uint(44100)), ("spf", uint(352)), ("shk", Value::Data(vec![1; 32]))])]),
+        )])),
+        bplist(&dict(vec![
+            ("networkTimeSecs", uint(5)),
+            ("networkTimeFrac", uint(u64::MAX)),
+            ("networkTimeTimelineID", uint(u64::MAX)),
+            ("rtpTime", uint(u64::MAX)),
+            ("rate", uint(1)),
+        ])),
+        bplist(&dict(vec![("flushFromSeq", uint(1)), ("flushFromTS", uint(2)), ("flushUntilSeq", uint(u64::MAX)), ("flushUntilTS", uint(3))])),
+        bplist(&dict(vec![("streams", Value::Array(vec![]))])),
+        bplist(&Value::Array(vec![Value::String("127.0.0.1".into()), dict(vec![("Addresses", Value::Array(vec![Value::String("10.1.1.1".into())]))])])),
+        bplist(&dict(vec![("ConfigurationDictionary", dict(vec![("Enable_HK_Access_Control", Value::Boolean(true))]))])),
+        bplist(&dict(vec![("qualifier", Value::Array(vec![Value::String("txtAirPlay".into())]))])),
+        b"volume: -12.5\r\nprogress: 1/2/3\r\n".to_vec(),
+        dmap_item(b"mlit", &dmap_item(b"minm", b"x")),
+        vec![0x46, 0x50, 0x4c, 0x59, 3, 1, 1, 0, 0, 0, 0, 4, 2, 0, 1, 0xbb],
+        // POST /command (feature bit 50): now playing (replace, merge, a new track), the commands, the play state
+        npi_body("replace", &[("Title", s("T")), ("Artist", s("A")), ("UniqueIdentifier", uint(1)), ("ArtworkData", Value::Data(vec![0xFF; 600]))]),
+        npi_body("merge", &[("ElapsedTime", Value::Real(3.5)), ("UniqueIdentifier", uint(u64::MAX))]),
+        npi_body("merge", &[("Title", Value::Integer(5.into())), ("Artist", Value::Data(vec![1, 2]))]),
+        bplist(&dict(vec![("type", s("updateMRPlaybackState")), ("params", dict(vec![("mrPlaybackState", uint(2))]))])),
+        bplist(&dict(vec![(
+            "type",
+            s("updateMRSupportedCommands"),
+        ), ("params", dict(vec![("mrSupportedCommandsFromSender", Value::Array(vec![Value::Data(bplist(&dict(vec![("kCommandInfoCommandKey", uint(1))])))]))]))])),
+    ];
+    let methods = [
+        "SETUP", "GET", "POST", "SETRATEANCHORTIME", "SETRATEANCHORTI", "FLUSHBUFFERED", "TEARDOWN", "SET_PARAMETER", "GET_PARAMETER",
+        "SETPEERS", "SETPEERSX", "FLUSH", "RECORD", "OPTIONS", "ANNOUNCE",
+    ];
+    let paths = ["/info", "/pair-setup", "/pair-verify", "/fp-setup", "/configure", "/feedback", "/command", "/command", "/audioMode", "/pair-add", "rtsp://x/1"];
+    let types = ["application/x-apple-binary-plist", "text/parameters", "application/x-dmap-tagged", "application/octet-stream"];
+    let mut c = rig.client();
+    // a session that plays, so the stream handlers run too
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let rounds: usize = std::env::var("AP_RECEIVER_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    for _ in 0..rounds {
+        let m = methods[rng.below(methods.len())];
+        let p = paths[rng.below(paths.len())];
+        let seed = &seeds[rng.below(seeds.len())];
+        let body = match rng.below(3) {
+            0 => {
+                let k = rng.below(300);
+                rng.bytes(k)
+            }
+            1 => rng.mutate(seed),
+            _ => seed.clone(),
+        };
+        let ct = types[rng.below(types.len())];
+        let mut req = c.request_bytes(m, p, &[("Content-Type", ct), ("RTP-Info", "rtptime=99")], &body);
+        if rng.below(100) == 0 {
+            // a head whose body is too large to keep (a plain connection: refused, it closes)
+            req = format!("{m} {p} RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", 1_048_577 + rng.below(1 << 20)).into_bytes();
+        }
+        let req = if rng.below(20) == 0 { rng.mutate(&req) } else { req };
+        if !poke(&mut rig, &mut c, &req) {
+            c = rig.client();
+            c.setup_session(&mut rig, "g");
+            c.setup_stream(&mut rig, buffered_stream());
+        }
+        if rng.below(50) == 0 {
+            rig.advance(rng.below(3_000_000) as u64);
+            rig.rx.music_pos(&mut rig.h, rng.next(), rng.next(), rng.next() as u32);
+            if let Some(fd) = rig.h.music_fd {
+                rig.rx.music_writable(&mut rig.h, fd);
+                let mut sink = vec![0u8; 1 << 20];
+                let _ = rig.h.music.as_mut().map(|m| m.read(&mut sink));
+            }
+        }
+    }
+
+    // paired (encrypted), with the trace on: the handlers of bit 50's requests, and bodies too large to keep (skipped
+    // whole, the connection going on), among random requests
+    rig.h.tracing = true;
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let paired_rounds = (rounds / 20).max(60);
+    for i in 0..paired_rounds {
+        let m = ["POST", "SET_PARAMETER", "GET", "SETRATEANCHORTIME", "FLUSHBUFFERED"][rng.below(5)];
+        let p = ["/command", "/audioMode", "/info", "rtsp://x/1"][rng.below(4)];
+        let ct = types[rng.below(types.len())];
+        let seed = &seeds[rng.below(seeds.len())];
+        let body = if rng.below(2) == 0 { rng.mutate(seed) } else { seed.clone() };
+        let mut req = c.request_bytes(m, p, &[("Content-Type", ct)], &body);
+        if i % 25 == 0 {
+            // a body past 1 MiB: skipped unread, then answered
+            let n = 1_048_577 + rng.below(200_000);
+            req = c.request_bytes(m, p, &[("Content-Type", ct)], &vec![0x5A; n]);
+        }
+        let wire = c.cipher.as_mut().unwrap().encrypt(&req).unwrap();
+        if !feed(&mut rig, &mut c, &wire) {
+            c = rig.client();
+            c.pair(&mut rig);
+            c.setup_session(&mut rig, "g");
+            c.setup_stream(&mut rig, buffered_stream());
+            continue;
+        }
+        // whatever came back (the replies are read so they never hold the connection back)
+        let _ = c.read_some();
+        c.plain.clear();
+    }
+    rig.h.tracing = false;
+    assert!(rig.h.traces.iter().any(|t| t.contains("POST /command")), "traced");
+    assert!(rig.h.traces.iter().any(|t| t.contains("not read") && t.contains("-> 200")), "a body too large to keep went by, answered");
+
+    // the data connection: framed garbage, plausible headers with random payloads, and a broken frame
+    let mut c = rig.client();
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let (mut data, data_fd) = rig.connect(2);
+    assert!(rig.h.watched.contains(&data_fd), "the data connection is taken");
+    for i in 0..2000u32 {
+        let mut pkt = vec![0x80, 0, 0, 0];
+        pkt[1..4].copy_from_slice(&(i & 0x7F_FFFF).to_be_bytes()[1..]);
+        pkt.extend_from_slice(&(i * 1024).to_be_bytes());
+        let ssrc = [0x1600_0000u32, 0x1500_0000, 0x1700_0000, 0x0000_FACE, rng.next() as u32][rng.below(5)];
+        pkt.extend_from_slice(&ssrc.to_be_bytes());
+        let n = rng.below(600);
+        pkt.extend(rng.bytes(n));
+        let mut framed = ((pkt.len() + 2) as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&pkt);
+        let _ = data.set_nonblocking(false);
+        if data.write_all(&framed).is_err() {
+            break;
+        }
+        if i % 50 == 0 {
+            rig.pump(data_fd);
+        }
+    }
+    let _ = data.write_all(&[0, 1, 2, 3]);
+    for _ in 0..20 {
+        rig.pump(data_fd);
+        rig.advance(10_000);
+    }
+
+    // datagrams of any size at every UDP port
+    let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ports: Vec<(RawFd, u16)> = rig.h.udp.iter().map(|u| (u.1, u.2)).chain(rig.h.ptp.iter().map(|p| (p.1, p.2))).collect();
+    for round in 0..200 {
+        for &(_, port) in &ports {
+            let n = rng.below(1400);
+            let mut d = rng.bytes(n);
+            if round % 3 == 0 && d.len() > 2 {
+                d[0] = 0x80 | (d[0] & 0x1f);
+                d[1] = [0xD7, 0xD6, 0x60][rng.below(3)];
+            }
+            let _ = s.send_to(&d, (Ipv4Addr::LOCALHOST, port));
+        }
+        if round % 10 == 0 {
+            for &(fd, _) in &ports {
+                rig.pump(fd);
+            }
+        }
+    }
+    for &(fd, _) in &ports {
+        rig.pump(fd);
+    }
+    rig.advance(2_000_000);
+    rig.rx.stop(&mut rig.h);
+}
+
+
+/// A binary plist dictionary of 8-byte integers written as Apple's senders write them (marker 0x13, the value's 64
+/// bits whatever their sign: airplay-esp32 docs/rtsp-spec.md SETRATEANCHORTIME). The plist crate's own writer would
+/// store a value of 2^63 or more as a 16-byte integer.
+fn bplist_u64_dict(items: &[(&str, u64)]) -> Vec<u8> {
+    let n = items.len();
+    let mut out = b"bplist00".to_vec();
+    let mut offsets = vec![out.len()];
+    out.push(0xD0 | n as u8);
+    out.extend((0..n).map(|i| (1 + i) as u8));
+    out.extend((0..n).map(|i| (1 + n + i) as u8));
+    for (k, _) in items {
+        offsets.push(out.len());
+        if k.len() < 15 {
+            out.push(0x50 | k.len() as u8);
+        } else {
+            out.extend_from_slice(&[0x5F, 0x10, k.len() as u8]);
+        }
+        out.extend_from_slice(k.as_bytes());
+    }
+    for (_, v) in items {
+        offsets.push(out.len());
+        out.push(0x13);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    let table = out.len();
+    out.extend(offsets.iter().map(|&o| o as u8));
+    let mut trailer = [0u8; 32];
+    trailer[6] = 1;
+    trailer[7] = 1;
+    trailer[8..16].copy_from_slice(&(offsets.len() as u64).to_be_bytes());
+    trailer[24..32].copy_from_slice(&(table as u64).to_be_bytes());
+    out.extend_from_slice(&trailer);
+    out
+}
+
+fn state(rig: &Rig) -> Option<MusicState> {
+    rig.h.music_states.last().map(|s| s.0)
+}
+
+fn rate(c: &mut Client, rig: &mut Rig, r: u64) {
+    assert_eq!(c.plist_request(rig, "SETRATEANCHORTIME", "rtsp://x/1", &dict(vec![("rate", uint(r))])).status, 200);
+}
+
+#[test]
+fn an_anchor_with_8_byte_values_above_2_63_reads_as_apple_sends_it() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let body = bplist_u64_dict(&[
+        ("networkTimeSecs", 1000),
+        ("networkTimeFrac", 0xC000_0000_0000_0000),
+        ("networkTimeTimelineID", 0xC416_8FB7_ECF9_0008),
+        ("rtpTime", 12345),
+        ("rate", 1),
+    ]);
+    assert!(body.contains(&0x13));
+    let r = c.request(&mut rig, "SETRATEANCHORTIME", "rtsp://x/1", &[("Content-Type", "application/x-apple-binary-plist")], &body);
+    assert_eq!(r.status, 200);
+    // secs + 0.75 s, on timeline c4168fb7ecf90008
+    assert!(
+        rig.h.logs.iter().any(|l| l.contains("play (rtp 12345 at 1000.750000000 on c4168fb7ecf90008")),
+        "{:?}",
+        rig.h.logs
+    );
+}
+
+#[test]
+fn a_next_stream_of_the_same_format_goes_on_in_the_open_output() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(rig.h.music_opens.len(), 1);
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    // a second stream SETUP of the same format: no MUSIC_CLOSE, no MUSIC_OPEN, still PLAYING
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (1, 0), "{:?}", rig.h.music_opens);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    // TEARDOWN of the streams, then a new one within a few seconds (a change of stream type): the same
+    let td = dict(vec![("streams", Value::Array(vec![dict(vec![("type", uint(103))])]))]);
+    assert_eq!(c.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &td).status, 200);
+    rig.advance(1_000_000);
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (1, 0));
+    // another format: opened anew at it
+    let st = dict(vec![
+        ("type", uint(103)),
+        ("audioFormat", uint(0x80_0000)),
+        ("ct", uint(4)),
+        ("spf", uint(1024)),
+        ("sr", uint(48000)),
+        ("shk", Value::Data(vec![7; 32])),
+        ("controlPort", uint(6001)),
+    ]);
+    c.setup_stream(&mut rig, st);
+    assert_eq!(rig.h.music_opens, vec![(44100, 2), (48000, 2)]);
+    assert_eq!(rig.h.music_closes, 1);
+}
+
+#[test]
+fn playing_again_after_a_pause_opens_the_output_anew() {
+    // hassmic drops what it reads while the stream is not PLAYING, and MUSIC_POS does not count it: after a pause
+    // the frames counted here and the frames it played differ by what was queued. A new output counts from 0 again.
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(rig.h.music_opens.len(), 1);
+    rate(&mut c, &mut rig, 0);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    assert_eq!(rig.h.music_closes, 0, "paused, not closed");
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (2, 1));
+    // the new stream is written from its start
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    let mut got = vec![0u8; 1 << 20];
+    assert!(rig.h.music.as_mut().unwrap().read(&mut got).unwrap() > 0);
+
+    // an immediate flush (a seek): PAUSED at once, so hassmic drops what is queued; the next play opens anew
+    let f = dict(vec![("flushUntilSeq", uint(100)), ("flushUntilTS", uint(50000))]);
+    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (3, 2));
+    // hassmic still busy with the stream before (it plays out what was written): opened a moment later
+    rate(&mut c, &mut rig, 0);
+    rig.h.music_busy = 1;
+    rate(&mut c, &mut rig, 1);
+    assert!(rig.h.music.is_none());
+    rig.advance(200_000);
+    assert!(rig.h.music.is_some(), "opened again after BUSY");
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn the_senders_play_lifts_hassmics_pause() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rate(&mut c, &mut rig, 1);
+    // the Echo's button: paused here (and asked of the sender)
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Pause);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    // the sender obeys, then the user presses play on the phone
+    rate(&mut c, &mut rig, 0);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(state(&rig), Some(MusicState::Playing), "the sender's play is heard");
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    let mut got = vec![0u8; 1 << 20];
+    assert!(rig.h.music.as_mut().unwrap().read(&mut got).unwrap() > 0, "written again");
+    // a sender that ignores the pause (play never off) does not lift it by anchoring again
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Pause);
+    let anchor = dict(vec![("networkTimeSecs", uint(1000)), ("rtpTime", uint(1)), ("rate", uint(1))]);
+    assert_eq!(c.plist_request(&mut rig, "SETRATEANCHORTIME", "rtsp://x/1", &anchor).status, 200);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    // a new stream does
+    c.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn when_another_source_takes_the_speaker_it_keeps_it() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rate(&mut c, &mut rig, 1);
+    // another plugin opened a stream: ours ends, writes fail (EPIPE)
+    let fd = rig.h.music_fd.unwrap();
+    rig.h.music = None;
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert_eq!(rig.h.music_closes, 1);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    // not opened again on its own, however long
+    for _ in 0..30 {
+        rig.advance(1_000_000);
+    }
+    assert_eq!(rig.h.music_opens.len(), 1, "the speaker is not taken back");
+    // the sender pauses (asked to) and plays again: that is the owner's doing
+    rate(&mut c, &mut rig, 0);
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(rig.h.music_opens.len(), 2);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn a_volume_set_on_the_echo_stands() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.rx.volume(&mut rig.h, 30);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    let set = |c: &mut Client, rig: &mut Rig, db: &str| {
+        let r = c.request(rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], format!("volume: {db}\r\n").as_bytes());
+        assert_eq!(r.status, 200);
+    };
+    set(&mut c, &mut rig, "-15.000000");
+    assert_eq!(rig.h.volumes, vec![50]);
+    // hassmic says so (our own set coming back): nothing changes
+    rig.rx.volume(&mut rig.h, 50);
+    // the owner turns the Echo down to 20 %: that stands, nothing sets it back
+    rig.rx.volume(&mut rig.h, 20);
+    for _ in 0..20 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes, vec![50], "the Echo's own change was not undone");
+    // a burst from the slider: hassmic reports values of it in between; the last one still goes out
+    for i in 0..12 {
+        set(&mut c, &mut rig, &format!("{:.6}", -20.0 + f64::from(i)));
+    }
+    let first = rig.h.volumes.clone();
+    if let Some(&v) = first.get(1) {
+        rig.rx.volume(&mut rig.h, v);
+    }
+    for _ in 0..20 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes.last(), Some(&ap_receiver::volume::db_to_percent(-9.0)), "{:?}", rig.h.volumes);
+    // the session ends; the owner moves the volume; switching the setting to Echo volume moves nothing
+    let r = c.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![]));
+    assert_eq!(r.status, 200);
+    assert!(c.closed(&mut rig));
+    rig.rx.volume(&mut rig.h, 35);
+    let n = rig.h.volumes.len();
+    let mut cfg2 = rig.rx.config_ref().clone();
+    cfg2.volume_mode = VolumeMode::Ignore;
+    rig.rx.config(&mut rig.h, cfg2.clone());
+    cfg2.volume_mode = VolumeMode::Device;
+    rig.rx.config(&mut rig.h, cfg2);
+    for _ in 0..10 {
+        rig.advance(500_000);
+    }
+    assert_eq!(rig.h.volumes.len(), n, "{:?}", rig.h.volumes);
+}
+
+/// The next request on event connection EV, deciphered with CIPHER (None: none came, or it does not decipher).
+fn event_request(ev: &mut TcpStream, cipher: &mut HapChannel) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut plain = Vec::new();
+    let mut buf = [0u8; 65536];
+    for _ in 0..100 {
+        match ev.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+        plain.extend(cipher.decrypt(&mut raw).ok()?);
+        if let Ok(Some((req, _))) = parse_request(&plain) {
+            let v = plist::from_bytes::<Value>(&req.body).ok();
+            let ty = v.as_ref().and_then(|v| v.as_dictionary()?.get("type")?.as_string().map(str::to_string)).unwrap_or_default();
+            return Some(format!("{} {} {ty}", req.method, req.path));
+        }
+    }
+    None
+}
+
+#[test]
+fn remote_control_and_ptp_sessions_of_one_sender_get_their_own_event_connections() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    // a Mac: its remote-control-only connection and its PTP one, both from 127.0.0.1, both answered before either
+    // event connection comes, and the connections then come in the other order
+    let mut rc = rig.client();
+    rc.pair(&mut rig);
+    let mut pc = rig.client();
+    pc.pair(&mut rig);
+    let v = dict(vec![("timingProtocol", Value::String("None".into())), ("isRemoteControlOnly", Value::Boolean(true))]);
+    let r = rc.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &v);
+    let rc_reply = plist::from_bytes::<Value>(&r.body).unwrap();
+    assert_eq!(get_u64(&rc_reply, "eventPort"), Some(u64::from(LISTEN_BASE + 3)), "the remote-control port");
+    let s1 = pc.setup_session(&mut rig, "g");
+    assert_eq!(get_u64(&s1, "eventPort"), Some(u64::from(LISTEN_BASE + 1)));
+    let (mut ev_ptp, _) = rig.connect(1);
+    let (mut ev_rc, _) = rig.connect(3);
+    let mut k_ptp = HapChannel::client(&pc.shared, ChannelKind::Events);
+    let mut k_rc = HapChannel::client(&rc.shared, ChannelKind::Events);
+    assert_eq!(event_request(&mut ev_ptp, &mut k_ptp).as_deref(), Some("POST /command updateInfo"), "the PTP session's keys");
+    assert_eq!(event_request(&mut ev_rc, &mut k_rc).as_deref(), Some("POST /command updateInfo"), "the remote-control session's keys");
+
+    // its type-130 stream with a seed: a data port (once), whose connection is held open
+    let st = dict(vec![("type", uint(130)), ("seed", Value::Integer(0xF00D_0000_0000_0001u64.into())), ("clientID", Value::String("x".into()))]);
+    let r = rc.setup_stream(&mut rig, st.clone());
+    let s = &r.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!((get_u64(s, "type"), get_u64(s, "streamID")), (Some(130), Some(1)));
+    assert_eq!(get_u64(s, "dataPort"), Some(u64::from(LISTEN_BASE + 3)));
+    let (mut data, _) = rig.connect(3);
+    std::thread::sleep(Duration::from_millis(5));
+    let mut b = [0u8; 16];
+    assert!(matches!(data.read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "held open");
+    let r = rc.setup_stream(&mut rig, st);
+    let s = &r.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(get_u64(s, "dataPort"), None, "only the first time");
+    // without a seed: none
+    let mut rc2 = rig.client();
+    rc2.plist_request(&mut rig, "SETUP", "rtsp://127.0.0.1/1", &v);
+    let r = rc2.setup_stream(&mut rig, dict(vec![("type", uint(130))]));
+    let s = &r.as_dictionary().unwrap().get("streams").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(get_u64(s, "dataPort"), None);
+    // the remote-control connection ends: its data connection with it
+    let td = rc.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![]));
+    assert_eq!(td.status, 200);
+    assert!(rc.closed(&mut rig));
+    for _ in 0..50 {
+        match data.read(&mut b) {
+            Ok(0) => break,
+            _ => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    assert!(matches!(data.read(&mut b), Ok(0)), "closed with its session");
+}
+
+#[test]
+fn the_principals_event_connection_is_never_the_one_evicted() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    let (mut ev, _) = rig.connect(1);
+    let mut k = HapChannel::client(&c.shared, ChannelKind::Events);
+    assert_eq!(event_request(&mut ev, &mut k).as_deref(), Some("POST /command updateInfo"));
+    c.setup_stream(&mut rig, buffered_stream());
+    // others fill the event slots, again and again, from SETUPs without pairing
+    let mut others = Vec::new();
+    for _ in 0..12 {
+        let mut o = rig.client();
+        o.setup_session(&mut rig, "h");
+        let (e, _) = rig.connect(1);
+        others.push((o, e));
+    }
+    // still open: the principal's MediaRemote commands still go out on it
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Next);
+    assert_eq!(event_request(&mut ev, &mut k).as_deref(), Some("POST /command sendMediaRemoteCommand"));
+}
+
+#[test]
+fn pipelined_requests_that_are_not_read_hold_the_sender_back() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    // GET /info after GET /info, none of the replies read (more than any socket buffers hold)
+    const N: usize = 3000;
+    let mut all = Vec::new();
+    for _ in 0..N {
+        all.extend(c.request_bytes("GET", "/info", &[], &[]));
+    }
+    let mut at = 0;
+    let write_some = |c: &mut Client, at: &mut usize| {
+        while *at < all.len() {
+            match c.sock.write(&all[*at..]) {
+                Ok(n) => *at += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
+    for _ in 0..2000 {
+        write_some(&mut c, &mut at);
+        rig.pump(c.server_fd);
+        if !rig.h.watched.contains(&c.server_fd) {
+            break;
+        }
+    }
+    assert!(!rig.h.watched.contains(&c.server_fd), "not read while its replies wait");
+    // the sender reads: everything is answered, in order, and the connection is read again
+    let mut answered = 0;
+    for _ in 0..20_000 {
+        write_some(&mut c, &mut at);
+        rig.advance(30_000);
+        // (the host's poll: readable while it is watched and has something)
+        if rig.h.watched.contains(&c.server_fd) {
+            rig.pump(c.server_fd);
+        }
+        assert!(c.read_some().is_some(), "still open");
+        while let Ok(Some((r, n))) = parse_response(&c.plain) {
+            c.plain.drain(..n);
+            answered += 1;
+            assert_eq!(r.header("CSeq"), Some(answered.to_string().as_str()));
+        }
+        if answered == N {
+            break;
+        }
+    }
+    assert_eq!(answered, N);
+    assert!(rig.h.watched.contains(&c.server_fd), "read again");
+    assert_eq!(c.request(&mut rig, "OPTIONS", "*", &[], &[]).status, 200);
+}
+
+#[test]
+fn large_bodies_on_many_connections_stay_within_the_memory_budget() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    // before pairing nothing large is taken
+    let mut u = rig.client();
+    let head = format!("POST /fp-setup RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", 1_000_000);
+    u.send_bytes(head.as_bytes());
+    u.send_bytes(&vec![0u8; 70_000]);
+    assert!(u.closed(&mut rig), "an unpaired connection's large body");
+    // paired: each holds most of a 1 MB body; the principal's survives, the others go once they hold too much
+    let mut p = rig.client();
+    p.pair(&mut rig);
+    p.setup_session(&mut rig, "g");
+    p.setup_stream(&mut rig, buffered_stream());
+    let mut clients = Vec::new();
+    for _ in 0..9 {
+        let mut c = rig.client();
+        c.pair(&mut rig);
+        let head = format!("POST /configure RTSP/1.0\r\nCSeq: 9\r\nContent-Length: {}\r\n\r\n", 1_000_000);
+        let mut b = head.into_bytes();
+        b.extend(vec![0u8; 990_000]);
+        let wire = c.cipher.as_mut().unwrap().encrypt(&b).unwrap();
+        // fed as the receiver takes it
+        let mut at = 0;
+        for _ in 0..10_000 {
+            if at >= wire.len() {
+                break;
+            }
+            match c.sock.write(&wire[at..]) {
+                Ok(n) => at += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => rig.pump(c.server_fd),
+                Err(_) => break,
+            }
+        }
+        for _ in 0..40 {
+            rig.pump(c.server_fd);
+        }
+        clients.push(c);
+    }
+    let closed = clients
+        .iter_mut()
+        .filter(|c| {
+            let mut b = [0u8; 16];
+            match (&c.sock).read(&mut b) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+        })
+        .count();
+    assert!(closed >= 3, "{closed} closed to stay within the budget");
+    assert_eq!(p.request(&mut rig, "OPTIONS", "*", &[], &[]).status, 200, "the principal's connection lives");
+    assert!(rig.rx.session_active());
+}
+
+#[test]
+fn pairing_again_inside_an_encrypted_session_keeps_what_came_after_it() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    // pair-setup again, on the encrypted channel; M3 and a GET /info sent together (both with the old keys)
+    let mut t = TransientSetup::new("3939");
+    let hdr = [("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "4")];
+    let r = c.request(&mut rig, "POST", "/pair-setup", &hdr, &t.m1());
+    assert_eq!(r.status, 200);
+    let m3 = t.m3(&r.body).unwrap();
+    let mut both = c.request_bytes("POST", "/pair-setup", &hdr, &m3);
+    both.extend(c.request_bytes("GET", "/info", &[], &[]));
+    c.send_bytes(&both);
+    // the M4 reply comes with the old keys, what follows with the new ones
+    let mut raw = Vec::new();
+    let mut m4: Option<Response> = None;
+    let mut info: Option<Response> = None;
+    let mut new_cipher: Option<HapChannel> = None;
+    let mut plain_new = Vec::new();
+    let mut plain_old = Vec::new();
+    for _ in 0..200 {
+        rig.pump(c.server_fd);
+        let mut buf = [0u8; 65536];
+        match c.sock.read(&mut buf) {
+            Ok(0) => panic!("the connection was closed"),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+        loop {
+            if raw.len() < 2 {
+                break;
+            }
+            let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+            if raw.len() < 2 + len + 16 {
+                break;
+            }
+            let mut frame: Vec<u8> = raw.drain(..2 + len + 16).collect();
+            match new_cipher.as_mut() {
+                None => {
+                    plain_old.extend(c.cipher.as_mut().unwrap().decrypt(&mut frame).unwrap());
+                    if let Ok(Some((r, n))) = parse_response(&plain_old) {
+                        plain_old.drain(..n);
+                        let k = t.finish(&r.body).unwrap();
+                        new_cipher = Some(HapChannel::client(&k, ChannelKind::Control));
+                        m4 = Some(r);
+                    }
+                }
+                Some(nc) => {
+                    plain_new.extend(nc.decrypt(&mut frame).unwrap());
+                    if let Ok(Some((r, _))) = parse_response(&plain_new) {
+                        info = Some(r);
+                    }
+                }
+            }
+        }
+        if info.is_some() {
+            break;
+        }
+    }
+    assert_eq!(m4.map(|r| r.status), Some(200));
+    let info = info.expect("the request after the pairing was answered");
+    assert_eq!(info.status, 200);
+    assert_eq!(info.header("CSeq"), Some(c.cseq.to_string().as_str()));
+}

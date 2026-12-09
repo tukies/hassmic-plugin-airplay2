@@ -4,7 +4,8 @@ would release (the package, signed by the key keys/author.pub names, checked by 
 one given by its SHA-256), and each refusal, one at a time: a tag that is not the manifest's version, a source that
 is not the repository, a key that is not keys/author.pub's, no keys/author.pub (the template as it is), a program
 that is not the build job's.  What only GitHub can do is not here: the attestation (an OIDC token, Sigstore) and the
-release's upload.  Run by `make release-test` (build.yml's build job, which has zig); PLUGIN_CC as the Makefile's."""
+release's upload.  Run by `make release-test` (build.yml's build job, with the pinned Rust first on PATH); cargo as
+the Makefile takes it.  Adapted from hassmic-plugin-template's (0BSD)."""
 import atexit, hashlib, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
