@@ -1,0 +1,9 @@
+[package]
+name = "ap-hassmic"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+ap-host = { path = "../ap-host" }

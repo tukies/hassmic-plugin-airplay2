@@ -1,0 +1,14 @@
+[package]
+name = "ap-receiver"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+ap-host = { path = "../ap-host" }
+ap-hap = { path = "../ap-hap" }
+ap-proto = { path = "../ap-proto" }
+ap-ptp = { path = "../ap-ptp" }
+ap-audio = { path = "../ap-audio" }
+plist = "1"

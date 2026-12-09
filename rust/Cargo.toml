@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[package]
+# The program inside the package is always called "plugin"; the plugin's id, name and version are manifest.json's.
+name = "plugin"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "An AirPlay 2 receiver for hassmic (Echo) and for plain Linux"
+publish = false
+
+[dependencies]
+ap-host = { path = "crates/ap-host" }
+ap-receiver = { path = "crates/ap-receiver" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ap-hassmic = { path = "crates/ap-hassmic" }
+ap-standalone = { path = "crates/ap-standalone" }
+
+[[bin]]
+name = "plugin"
+path = "src/main.rs"
+
+[[bin]]
+name = "standalone"
+path = "src/bin/standalone.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"
