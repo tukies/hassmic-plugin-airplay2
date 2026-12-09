@@ -11,8 +11,9 @@ bridge or extra machine is involved: everything runs on the Echo.
 The same engine also builds as `standalone`, a plain Linux or macOS program, so you can try it on a Raspberry Pi or
 a PC first.
 
-> **Status: early.** It plays from a real iPhone and groups with a Mac (tested on a Raspberry Pi), but it has not
-> yet run on an Echo. See [Status](#status).
+> **Status: early.** It plays on an Echo Dot (3rd gen) from an iPhone, with track info and volume, and groups with
+> a Mac (tested on a Raspberry Pi). How closely an Echo keeps in step with other speakers is not measured yet. See
+> [Status](#status).
 
 ## Features
 
@@ -34,7 +35,8 @@ a PC first.
 | iPhone, title and artist, volume, skip, pause | Work; cover art up to the largest sent (about 170 KB) is accepted |
 | Grouped with a MacBook | Works: the receiver follows the Mac's clock as the group's master |
 | Reference sender against shairport-sync | The built-in test sender plays through real shairport-sync, which cross-checks it |
-| On an Echo | **Not yet tested.** The package builds and passes hassmic's file and index checks |
+| On an Echo Dot (3rd gen) | Plays from an iPhone; title and artist, volume (the Echo's own, both ways) and pause work |
+| Echo in step with other speakers | **Not measured yet** |
 | With a HomePod | **Not tested** (none available) |
 
 ## Install on an Echo
@@ -145,9 +147,12 @@ The design and the reasoning behind it are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Known limitations
 
-- **Echo and HomePod are untested** (see [Status](#status)). On an Echo the receiver keeps time using hassmic's
-  MUSIC_POS reports, which are noisy (about +-8 ms); the player fits a line over 60 s of them, but how close this
-  gets to other speakers is only known from the Pi.
+- **Sync on an Echo is not measured, and HomePods are untested** (see [Status](#status)). On an Echo the receiver
+  keeps time using hassmic's MUSIC_POS reports, which are noisy (about +-8 ms); the player fits a line over 60 s of
+  them, but how close this gets to other speakers is only known from the Pi.
+- **Echo volume** follows the sender within hassmic's limits (20 changes a minute): a drag moves the Echo every half
+  second and its last value lands within about half a second; after much dragging in one minute only where it ends
+  is set. Changes made on the Echo are sent to the sender as a volume command, which senders may or may not show.
 - **The PTP follower only listens** (no Delay_Req, as nqptp does), so a one-way network delay shows up as a small
   constant offset.
 - **Four TCP ports** (hassmic's `net.listen` limit): sessions share the event and remote-control ports, where

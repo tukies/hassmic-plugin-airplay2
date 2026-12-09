@@ -41,6 +41,14 @@ struct Mock {
     music_busy: u32,
     volumes: Vec<u8>,
     volume_busy: bool,
+    /// when each of `volumes` was set
+    volume_at: Vec<u64>,
+    /// answer VOLUME_SET as hassmic does (plugin.c: a bucket of ten refilled five a second, one of twenty refilled
+    /// twenty a minute, BUSY over either), counting the BUSYs
+    hassmic_rates: bool,
+    vol_sec: Option<(f64, u64)>,
+    vol_min: Option<(f64, u64)>,
+    volume_busies: u32,
     store: HashMap<String, Vec<u8>>,
     watched: Vec<RawFd>,
     /// the host asks for the per-request trace
@@ -131,7 +139,24 @@ impl Host for Mock {
         if self.volume_busy {
             return Err(HostError::Busy);
         }
+        let now = self.now_us();
+        if self.hassmic_rates {
+            // plugin.c bucket_take / bucket_rate, in milliseconds as there
+            let ms = now / 1000;
+            let take = |b: &mut Option<(f64, u64)>, per_sec: f64, cap: f64| {
+                let (mut t, at) = b.unwrap_or((cap, ms));
+                t = (t + (ms - at) as f64 * per_sec / 1000.0).min(cap);
+                let ok = t >= 1.0;
+                *b = Some((if ok { t - 1.0 } else { t }, ms));
+                ok
+            };
+            if !take(&mut self.vol_sec, 5.0, 10.0) || !take(&mut self.vol_min, 20.0 / 60.0, 20.0) {
+                self.volume_busies += 1;
+                return Err(HostError::Busy);
+            }
+        }
         self.volumes.push(percent);
+        self.volume_at.push(now);
         Ok(())
     }
     fn store_get(&mut self, key: &str) -> HostResult<Option<Vec<u8>>> {
@@ -250,6 +275,12 @@ impl Rig {
 
     fn pump(&mut self, fd: RawFd) {
         self.rx.readable(&mut self.h, fd);
+    }
+
+    /// Time moves only by `advance` from now on (so what the receiver and the Mock see never drifts apart).
+    fn freeze_clock(&mut self) {
+        let e = self.h.start.take().map_or(0, |s| s.elapsed().as_micros() as u64);
+        self.h.skew_us.set(self.h.skew_us.get() + e);
     }
 
     fn advance(&mut self, us: u64) {
@@ -1934,4 +1965,238 @@ fn pairing_again_inside_an_encrypted_session_keeps_what_came_after_it() {
     let info = info.expect("the request after the pairing was answered");
     assert_eq!(info.status, 200);
     assert_eq!(info.header("CSeq"), Some(c.cseq.to_string().as_str()));
+}
+
+/// A slider dragged as an iPhone sends it: a new volume every 60 ms for 2.4 s, then let go.
+fn drag(rig: &mut Rig, c: &mut Client, from_db: f64, to_db: f64) {
+    for i in 0..=40 {
+        let db = from_db + (to_db - from_db) * f64::from(i) / 40.0;
+        let r = c.request(rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], format!("volume: {db:.6}\r\n").as_bytes());
+        assert_eq!(r.status, 200);
+        rig.advance(60_000);
+    }
+}
+
+#[test]
+fn a_dragged_slider_lands_at_once_and_never_meets_hassmics_limits() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.freeze_clock();
+    rig.h.hassmic_rates = true;
+    rig.rx.volume(&mut rig.h, 30);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    // one press of the phone's volume key: the Echo follows at once
+    let r = c.request(&mut rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume: -15.000000\r\n");
+    assert_eq!(r.status, 200);
+    assert_eq!(rig.h.volumes, vec![50]);
+    // drags, one after another, more than hassmic's minute allows if every step went out
+    let ends = [-3.0, -27.0, -6.0, -24.0, -9.0, -21.0, -12.0, 0.0];
+    let mut from = -15.0;
+    for (n, &to) in ends.iter().enumerate() {
+        rig.advance(1_000_000);
+        let before = rig.h.volumes.len();
+        drag(&mut rig, &mut c, from, to);
+        // (once the minute's budget runs low only where each drag ends is set: the first drags move it all along)
+        if n < 4 {
+            assert!(rig.h.volumes.len() > before + 1, "drag {n}: the Echo moved while the slider did: {:?}", &rig.h.volumes[before..]);
+        }
+        // let go: the last value is the Echo's within 0.9 s
+        let want = ap_receiver::volume::db_to_percent(to);
+        let mut waited = 0;
+        while rig.h.volumes.last() != Some(&want) && waited < 900_000 {
+            rig.advance(50_000);
+            waited += 50_000;
+        }
+        assert_eq!(rig.h.volumes.last(), Some(&want), "drag {n}: the last value after {waited} us: {:?}", rig.h.volumes);
+        from = to;
+    }
+    assert_eq!(rig.h.volume_busies, 0, "hassmic said BUSY: {:?}", rig.h.volumes);
+    // never two VOLUME_SETs closer than hassmic applies them (500 ms)
+    for w in rig.h.volume_at.windows(2).skip(1) {
+        assert!(w[1] - w[0] >= 500_000, "{} us apart", w[1] - w[0]);
+    }
+}
+
+/// The next request the sender reads on its event connection, with its body.
+fn event_next(ev: &mut TcpStream, cipher: &mut HapChannel, raw: &mut Vec<u8>, plain: &mut Vec<u8>, tries: u32) -> Option<ap_testsender::rtsp::Request> {
+    let mut buf = [0u8; 65536];
+    for _ in 0..tries {
+        if let Ok(Some((req, n))) = parse_request(plain) {
+            plain.drain(..n);
+            return Some(req);
+        }
+        match ev.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+        plain.extend(cipher.decrypt(raw).ok()?);
+    }
+    None
+}
+
+fn dvlc(req: &ap_testsender::rtsp::Request) -> Option<f64> {
+    let v = plist::from_bytes::<Value>(&req.body).ok()?;
+    let d = v.as_dictionary()?;
+    if d.get("type")?.as_string()? != "sendMediaRemoteCommand" || d.get("value")?.as_string()? != "dvlc" {
+        return None;
+    }
+    let f = d.get("volume")?.as_real()?;
+    assert_eq!(d.get("params")?.as_dictionary()?.get("volume")?.as_real(), Some(f));
+    Some(f)
+}
+
+#[test]
+fn the_echos_own_volume_is_told_to_the_sender() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.freeze_clock();
+    rig.rx.volume(&mut rig.h, 30);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    let (mut ev, _) = rig.connect(1);
+    let mut cipher = HapChannel::client(&c.shared, ChannelKind::Events);
+    let (mut raw, mut plain) = (Vec::new(), Vec::new());
+    let upd = event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).expect("updateInfo");
+    assert_eq!(upd.path, "/command");
+    c.setup_stream(&mut rig, buffered_stream());
+    let r = c.request(&mut rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume: -15.000000\r\n");
+    assert_eq!(r.status, 200);
+    assert_eq!(rig.h.volumes, vec![50]);
+    // our own value coming back is not told
+    rig.rx.volume(&mut rig.h, 50);
+    assert!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 20).is_none(), "our own value was told back");
+    // the Echo's key turns it down: the sender hears 0.2 at once
+    rig.rx.volume(&mut rig.h, 20);
+    let req = event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).expect("the volume told");
+    assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/command"));
+    assert_eq!(dvlc(&req), Some(0.2));
+    // two more presses at once: the last is told, once
+    rig.rx.volume(&mut rig.h, 30);
+    rig.rx.volume(&mut rig.h, 40);
+    rig.advance(300_000);
+    let req = event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).expect("the last volume told");
+    assert_eq!(dvlc(&req), Some(0.4));
+    rig.advance(300_000);
+    assert!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 20).is_none(), "told more than once");
+    // none of it was set back on the Echo
+    assert_eq!(rig.h.volumes, vec![50]);
+    // the sender sends it back as its volume: nothing to set, the Echo has it
+    let r = c.request(&mut rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], b"volume: -18.000000\r\n");
+    assert_eq!(r.status, 200);
+    rig.advance(1_000_000);
+    assert_eq!(rig.h.volumes, vec![50]);
+}
+
+/// A session in Echo volume mode with its event connection read: (rig, client, event connection, its cipher).
+fn device_session() -> (Rig, Client, TcpStream, HapChannel, Vec<u8>, Vec<u8>) {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.freeze_clock();
+    rig.rx.volume(&mut rig.h, 30);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    let (mut ev, _) = rig.connect(1);
+    let mut cipher = HapChannel::client(&c.shared, ChannelKind::Events);
+    let (mut raw, mut plain) = (Vec::new(), Vec::new());
+    event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).expect("updateInfo");
+    c.setup_stream(&mut rig, buffered_stream());
+    (rig, c, ev, cipher, raw, plain)
+}
+
+fn set_db(c: &mut Client, rig: &mut Rig, db: f64) {
+    let r = c.request(rig, "SET_PARAMETER", "rtsp://x/1", &[("Content-Type", "text/parameters")], format!("volume: {db:.6}\r\n").as_bytes());
+    assert_eq!(r.status, 200);
+}
+
+#[test]
+fn a_slow_drag_still_lands_at_once() {
+    // 30 s of a slow drag: a message every 60 ms, the percent changing only every ~600 ms
+    let (mut rig, mut c, ..) = device_session();
+    rig.h.hassmic_rates = true;
+    let (from, to) = (-27.14, -12.14);
+    for i in 0..=500 {
+        set_db(&mut c, &mut rig, from + (to - from) * f64::from(i) / 500.0);
+        rig.advance(60_000);
+    }
+    let want = ap_receiver::volume::db_to_percent(to);
+    let mut waited = 60_000;
+    while rig.h.volumes.last() != Some(&want) && waited < 600_000 {
+        rig.advance(50_000);
+        waited += 50_000;
+    }
+    assert_eq!(rig.h.volumes.last(), Some(&want), "the last value after {waited} us: {:?}", rig.h.volumes);
+    assert_eq!(rig.h.volume_busies, 0);
+}
+
+#[test]
+fn a_sender_repeating_a_told_volume_does_not_undo_the_echos_keys() {
+    let (mut rig, mut c, mut ev, mut cipher, mut raw, mut plain) = device_session();
+    set_db(&mut c, &mut rig, -15.0);
+    assert_eq!(rig.h.volumes, vec![50]);
+    rig.rx.volume(&mut rig.h, 50);
+    // the key held down: 40 told at once, 35 waits for its turn
+    rig.rx.volume(&mut rig.h, 40);
+    assert_eq!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).as_ref().and_then(dvlc), Some(0.4));
+    rig.advance(100_000);
+    rig.rx.volume(&mut rig.h, 35);
+    // the sender sends back the 0.4 it was told: the Echo stays at 35
+    set_db(&mut c, &mut rig, ap_receiver::volume::percent_to_db(40));
+    rig.advance(2_000_000);
+    assert_eq!(rig.h.volumes, vec![50], "the told value, sent back, was set again");
+    // and the sender's word replaced the 35 still to be told: nothing older than its own is told to it
+    assert!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 20).is_none(), "a stale volume was told");
+    // a new word of the sender's own is set as ever
+    set_db(&mut c, &mut rig, -9.0);
+    assert_eq!(rig.h.volumes.last(), Some(&ap_receiver::volume::db_to_percent(-9.0)));
+}
+
+#[test]
+fn a_key_back_to_a_value_we_set_is_still_told() {
+    let (mut rig, mut c, mut ev, mut cipher, mut raw, mut plain) = device_session();
+    set_db(&mut c, &mut rig, -15.0);
+    rig.rx.volume(&mut rig.h, 50);
+    rig.advance(1_000_000);
+    rig.rx.volume(&mut rig.h, 40);
+    assert_eq!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).as_ref().and_then(dvlc), Some(0.4));
+    rig.advance(1_000_000);
+    // the key goes back up to 50, which we set 2 s ago: it is the owner's, and told
+    rig.rx.volume(&mut rig.h, 50);
+    rig.advance(300_000);
+    assert_eq!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).as_ref().and_then(dvlc), Some(0.5));
+    assert_eq!(rig.h.volumes, vec![50]);
+}
+
+#[test]
+fn hassmic_busy_resyncs_and_the_last_value_still_lands() {
+    let (mut rig, mut c, ..) = device_session();
+    rig.h.hassmic_rates = true;
+    // hassmic's minute nearly spent (by sets before ours knew of it)
+    rig.h.vol_min = Some((0.5, rig.h.now_us() / 1000));
+    drag(&mut rig, &mut c, -20.0, -5.0);
+    let want = ap_receiver::volume::db_to_percent(-5.0);
+    let mut waited = 0;
+    while rig.h.volumes.last() != Some(&want) && waited < 4_000_000 {
+        rig.advance(100_000);
+        waited += 100_000;
+    }
+    assert_eq!(rig.h.volumes.last(), Some(&want), "after {waited} us: {:?}", rig.h.volumes);
+    assert!(rig.h.volume_busies <= 1, "{} BUSY", rig.h.volume_busies);
+}
+
+#[test]
+fn a_tell_waiting_when_the_mode_changes_is_not_sent() {
+    let (mut rig, mut c, mut ev, mut cipher, mut raw, mut plain) = device_session();
+    set_db(&mut c, &mut rig, -15.0);
+    rig.rx.volume(&mut rig.h, 50);
+    rig.rx.volume(&mut rig.h, 40);
+    assert_eq!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).as_ref().and_then(dvlc), Some(0.4));
+    rig.rx.volume(&mut rig.h, 30);
+    let mut cfg2 = rig.rx.config_ref().clone();
+    cfg2.volume_mode = VolumeMode::Software;
+    rig.rx.config(&mut rig.h, cfg2);
+    rig.advance(500_000);
+    assert!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 20).is_none(), "told in Software mode");
 }

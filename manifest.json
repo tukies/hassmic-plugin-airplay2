@@ -1,4 +1,4 @@
-{ "id": "airplay2", "name": "AirPlay 2", "version": 1, "version_name": "0.1.0",
+{ "id": "airplay2", "name": "AirPlay 2", "version": 2, "version_name": "0.1.1",
   "requires": {"core": 1, "storage": 1, "net.listen": 1, "net.announce": 1, "net.udp": 1, "net.ptp": 1, "audio.music": 1, "audio.volume": 1},
   "author": "Adrian Tukendorf", "source": "https://github.com/tukies/hassmic-plugin-airplay2", "license": "MIT",
   "description": "An AirPlay 2 receiver: the Echo shows up in the AirPlay menu of iPhones, iPads and Macs and plays what they send, alone or grouped with other AirPlay 2 speakers.",

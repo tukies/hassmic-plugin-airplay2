@@ -58,10 +58,26 @@ const HOUSEKEEPING_US: u64 = 1_000_000;
 /// hassmic's ANNOUNCE: five at once, then one every 10 s (PROTOCOL.md:1348).
 const ANNOUNCE_BURST: u32 = 5;
 const ANNOUNCE_REFILL_US: u64 = 10_000_000;
-/// hassmic's VOLUME_SET: five a second, twenty a minute; we keep under both.
-const VOLUME_BURST: u32 = 4;
-const VOLUME_REFILL_US: u64 = 3_000_000;
-const VOLUME_SPACING_US: u64 = 250_000;
+/// hassmic's VOLUME_SET (plugin.c `PM_VOLUME_SET`, `vol_flush`): a bucket of twenty a minute (full at the start,
+/// one back every 3 s) beside five a second, and the Echo's volume set from the latest value at most every 500 ms.
+/// So a value sent sooner than 500 ms after the one before only spends the minute: we send at most that often (which
+/// also keeps far under five a second), keep our own copy of the minute's bucket a little under hassmic's, and spend
+/// its last tokens only on a value that settled (the slider let go), so the last value of a drag always goes out at
+/// once instead of 3 s later.
+const VOLUME_SPACING_US: u64 = 500_000;
+const VOLUME_MINUTE_CAP: f64 = 19.0;
+const VOLUME_REFILL_US: f64 = 3_200_000.0;
+/// tokens a value still moving may not spend: they are the settled value's
+const VOLUME_RESERVE: f64 = 3.0;
+/// below this many tokens a value still moving goes out only every second (the minute lasts longer)
+const VOLUME_LOW: f64 = 10.0;
+const VOLUME_LOW_SPACING_US: u64 = 1_000_000;
+/// no new value from the sender this long: the drag ended and this one is the last
+const VOLUME_SETTLE_US: u64 = 300_000;
+/// The Echo's own volume told to the sender at most this often (the last one waits).
+const VOLUME_TELL_SPACING_US: u64 = 250_000;
+/// A sender's volume that repeats what we told it this recently is its echo, not a new word.
+const VOLUME_TOLD_ECHO_US: u64 = 2_000_000;
 /// Opening the music stream again after it failed or broke (hassmic: ten opens a minute).
 const MUSIC_RETRY_US: u64 = 3_000_000;
 /// A connection whose reply did not fit its socket is tried again this soon.
@@ -244,32 +260,84 @@ const VOLUME_ECHO_US: u64 = 5_000_000;
 struct DeviceVolume {
     want: Option<u8>,
     sent: Option<u8>,
-    tokens: u32,
-    refill_at_us: u64,
+    /// our copy of hassmic's minute bucket, as of `at_us` (None: full, never used)
+    tokens: f64,
+    at_us: Option<u64>,
     last_us: Option<u64>,
+    /// when the sender last sent a volume (a drag still moving is never settled, even while its percent stays)
+    changed_us: u64,
     /// (percent, when) of our VOLUME_SETs lately
     recent: VecDeque<(u8, u64)>,
+    /// the device's volume, set elsewhere, to tell the sender (a MediaRemote volume command), and when we last told
+    tell: Option<u8>,
+    told_us: Option<u64>,
+    /// (percent, when) of what we told the sender lately
+    told: VecDeque<(u8, u64)>,
 }
 
 impl DeviceVolume {
     fn new() -> Self {
-        DeviceVolume { want: None, sent: None, tokens: VOLUME_BURST, refill_at_us: 0, last_us: None, recent: VecDeque::new() }
+        DeviceVolume {
+            want: None,
+            sent: None,
+            tokens: VOLUME_MINUTE_CAP,
+            at_us: None,
+            last_us: None,
+            changed_us: 0,
+            recent: VecDeque::new(),
+            tell: None,
+            told_us: None,
+            told: VecDeque::new(),
+        }
     }
 
-    /// Whether hassmic's VOLUME P is what we set lately.
-    fn is_echo(&self, p: u8, now: u64) -> bool {
-        self.recent.iter().any(|&(v, at)| v == p && now.saturating_sub(at) <= VOLUME_ECHO_US)
+    /// The sender's volume, as a device volume, to be set.
+    fn set_want(&mut self, p: u8, now: u64) {
+        self.want = Some(p);
+        self.changed_us = now;
+    }
+
+    /// Whether hassmic's VOLUME P is what we set lately; if so, it and what we set before it are spent (hassmic
+    /// applies our values in order and only ever moves on to a newer one, so none of those can come back).
+    fn take_echo(&mut self, p: u8, now: u64) -> bool {
+        self.recent.retain(|&(_, at)| now.saturating_sub(at) <= VOLUME_ECHO_US);
+        match self.recent.iter().rposition(|&(v, _)| v == p) {
+            Some(i) => {
+                self.recent.drain(..=i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the sender's volume P only repeats what we told it lately; if so, it and what was told before it
+    /// are spent.
+    fn take_told(&mut self, p: u8, now: u64) -> bool {
+        self.told.retain(|&(_, at)| now.saturating_sub(at) <= VOLUME_TOLD_ECHO_US);
+        match self.told.iter().rposition(|&(v, _)| v == p) {
+            Some(i) => {
+                self.told.drain(..=i);
+                true
+            }
+            None => false,
+        }
     }
 
     fn refill(&mut self, now: u64) {
-        if self.tokens >= VOLUME_BURST {
-            self.refill_at_us = now.saturating_add(VOLUME_REFILL_US);
-            return;
+        if let Some(at) = self.at_us {
+            let gained = now.saturating_sub(at) as f64 / VOLUME_REFILL_US;
+            self.tokens = (self.tokens + gained).min(VOLUME_MINUTE_CAP);
         }
-        while self.tokens < VOLUME_BURST && now >= self.refill_at_us {
-            self.tokens += 1;
-            self.refill_at_us = self.refill_at_us.saturating_add(VOLUME_REFILL_US);
+        self.at_us = Some(now);
+    }
+
+    /// When the bucket holds `k` tokens (at once if it does).
+    fn when_tokens(&self, k: f64) -> u64 {
+        if self.tokens >= k {
+            return 0;
         }
+        let at = self.at_us.unwrap_or(0);
+        at.saturating_add(((k - self.tokens) * VOLUME_REFILL_US).ceil() as u64)
     }
 
     fn due_us(&self) -> Option<u64> {
@@ -277,7 +345,15 @@ impl DeviceVolume {
             return None;
         }
         let spaced = self.last_us.map_or(0, |l| l.saturating_add(VOLUME_SPACING_US));
-        Some(if self.tokens > 0 { spaced } else { spaced.max(self.refill_at_us) })
+        // a value still moving spends only what is above the reserve, and slower once the bucket runs low; once
+        // settled, any token
+        let moving_spacing = if self.tokens >= VOLUME_LOW { VOLUME_SPACING_US } else { VOLUME_LOW_SPACING_US };
+        let moving = self
+            .last_us
+            .map_or(0, |l| l.saturating_add(moving_spacing))
+            .max(self.when_tokens(1.0 + VOLUME_RESERVE));
+        let settled = spaced.max(self.changed_us.saturating_add(VOLUME_SETTLE_US)).max(self.when_tokens(1.0));
+        Some(moving.min(settled))
     }
 
     fn run(&mut self, h: &mut dyn Host, now: u64) {
@@ -285,14 +361,11 @@ impl DeviceVolume {
         if self.sent == Some(p) {
             return;
         }
-        if self.last_us.is_some_and(|l| now < l.saturating_add(VOLUME_SPACING_US)) {
-            return;
-        }
         self.refill(now);
-        if self.tokens == 0 {
+        if self.due_us().is_none_or(|t| t > now) {
             return;
         }
-        self.tokens -= 1;
+        self.tokens -= 1.0;
         self.last_us = Some(now);
         match h.volume_set(p) {
             Ok(()) => {
@@ -304,14 +377,19 @@ impl DeviceVolume {
                 self.recent.push_back((p, now));
             }
             Err(HostError::Busy) => {
-                self.tokens = 0;
-                self.refill_at_us = now.saturating_add(VOLUME_REFILL_US);
+                // hassmic's bucket is emptier than ours: start ours again from empty
+                self.tokens = 0.0;
             }
             Err(e) => {
                 h.log(&format!("airplay: volume_set {p}% refused: {e:?}"));
                 self.sent = Some(p);
             }
         }
+    }
+
+    fn tell_due_us(&self) -> Option<u64> {
+        self.tell?;
+        Some(self.told_us.map_or(0, |t| t.saturating_add(VOLUME_TELL_SPACING_US)))
     }
 }
 
@@ -634,8 +712,8 @@ impl Receiver {
             // the sender's volume, if a sender plays and set one, now sets the device's; otherwise the device keeps
             // its own (a mode change alone moves nothing)
             if self.cfg.volume_mode == VolumeMode::Device && self.principal.is_some() && self.sender_volume {
-                self.dev_volume.want = Some(volume::db_to_percent(self.airplay_volume));
                 let now = h.now_us();
+                self.dev_volume.set_want(volume::db_to_percent(self.airplay_volume), now);
                 self.dev_volume.run(h, now);
             }
         }
@@ -826,6 +904,9 @@ impl Receiver {
         if self.dev_volume.due_us().is_some_and(|t| t <= now) {
             self.dev_volume.run(h, now);
         }
+        if self.dev_volume.tell_due_us().is_some_and(|t| t <= now) {
+            self.tell_volume(h, now);
+        }
         // replies that did not fit their sockets; a connection that stopped being read while its replies waited
         // (crate::session: back-pressure) is read again once they went
         let mut i = 0;
@@ -901,6 +982,9 @@ impl Receiver {
         if let Some(w) = self.dev_volume.due_us() {
             t = t.min(w);
         }
+        if let Some(w) = self.dev_volume.tell_due_us() {
+            t = t.min(w);
+        }
         if let Some(w) = self.music_retry_us {
             t = t.min(w);
         }
@@ -933,14 +1017,52 @@ impl Receiver {
     /// hassmic's VOLUME: the device's volume moved (from anywhere). A volume set elsewhere (the Echo's keys, its
     /// voice, Home Assistant) stands until the sender sets a new one (PROTOCOL.md: "unless the volume is set
     /// elsewhere in between: then that stands"); what we set lately coming back is not that.
+    ///
+    /// In Echo volume mode such a change is also told to the playing sender, so its slider follows the Echo's keys
+    /// ([`Receiver::tell_volume`]).
     pub fn volume(&mut self, h: &mut dyn Host, percent: u8) {
         let p = percent.min(100);
+        let now = h.now_us();
         self.device_volume = Some(p);
-        if self.dev_volume.is_echo(p, h.now_us()) {
+        if self.dev_volume.take_echo(p, now) {
             return;
         }
+        // set elsewhere: hassmic dropped whatever of ours waited, so nothing we set before can still come back
+        self.dev_volume.recent.clear();
         self.dev_volume.sent = Some(p);
         self.dev_volume.want = Some(p);
+        if self.cfg.volume_mode == VolumeMode::Device && self.principal.is_some() {
+            self.dev_volume.tell = Some(p);
+            if self.dev_volume.tell_due_us().is_some_and(|t| t <= now) {
+                self.limited(h, |s, h| s.tell_volume(h, now));
+            }
+        }
+    }
+
+    /// The device's volume, set on the Echo, told to the playing sender as the MediaRemote volume command
+    /// (airplay-esp32 docs/rtsp-spec.md "Event channel": `{type: "sendMediaRemoteCommand", value: "dvlc", volume: f,
+    /// params: {volume: f}}`, `f` the slider's position 0..1, `(dB + 30) / 30`). Best effort: senders were seen to
+    /// show the new volume and not to reply; one that sends it back as SET_PARAMETER sets what the device has already.
+    fn tell_volume(&mut self, h: &mut dyn Host, now: u64) {
+        let Some(p) = self.dev_volume.tell.take() else { return };
+        self.dev_volume.told_us = Some(now);
+        if self.cfg.volume_mode != VolumeMode::Device {
+            return;
+        }
+        let told = &mut self.dev_volume.told;
+        if told.len() >= 8 {
+            told.pop_front();
+        }
+        told.push_back((p, now));
+        let f = f64::from(p.min(100)) / 100.0;
+        let mut params = plist::Dictionary::new();
+        params.insert("volume".into(), plist::Value::Real(f));
+        let mut d = plist::Dictionary::new();
+        d.insert("type".into(), plist::Value::String("sendMediaRemoteCommand".into()));
+        d.insert("value".into(), plist::Value::String("dvlc".into()));
+        d.insert("volume".into(), plist::Value::Real(f));
+        d.insert("params".into(), plist::Value::Dictionary(params));
+        self.send_event_command(h, d);
     }
 
     /// hassmic's MUSIC_CMD. shairport-sync has no way to these from AirPlay 2 here (its DACP remote needs the
@@ -996,12 +1118,18 @@ impl Receiver {
     }
 
     pub(crate) fn remote_command_impl(&mut self, h: &mut dyn Host, command: u8) {
-        let Some(owner) = self.principal else { return };
-        let Some(i) = self.events.iter().position(|e| e.owner == owner && e.cipher.is_some()) else { return };
-        self.event_cseq = self.event_cseq.wrapping_add(1).max(1);
         let mut d = plist::Dictionary::new();
         d.insert("type".into(), plist::Value::String("sendMediaRemoteCommand".into()));
         d.insert("modernMediaRemoteCommand".into(), plist::Value::from(u64::from(command)));
+        self.send_event_command(h, d);
+    }
+
+    /// `POST /command` with body `d` to the principal session's sender on its encrypted event connection; nothing
+    /// without one.
+    fn send_event_command(&mut self, h: &mut dyn Host, d: plist::Dictionary) {
+        let Some(owner) = self.principal else { return };
+        let Some(i) = self.events.iter().position(|e| e.owner == owner && e.cipher.is_some()) else { return };
+        self.event_cseq = self.event_cseq.wrapping_add(1).max(1);
         let body = to_bplist(&plist::Value::Dictionary(d));
         let mut msg = format!(
             "POST /command RTSP/1.0\r\nCSeq: {}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
@@ -1154,8 +1282,15 @@ impl Receiver {
         self.sender_volume = true;
         match self.cfg.volume_mode {
             VolumeMode::Device => {
-                self.dev_volume.want = Some(volume::db_to_percent(db));
                 let now = h.now_us();
+                let p = volume::db_to_percent(db);
+                // the sender's own word replaces a change of the Echo's still to be told
+                self.dev_volume.tell = None;
+                if self.dev_volume.take_told(p, now) {
+                    // only what we told it, back: the device has that, or has moved on since; set nothing
+                    return;
+                }
+                self.dev_volume.set_want(p, now);
                 self.dev_volume.run(h, now);
             }
             VolumeMode::Software => {
@@ -1243,6 +1378,8 @@ impl Receiver {
         self.gcgl = false;
         self.user_paused = false;
         self.sender_volume = false;
+        self.dev_volume.tell = None;
+        self.dev_volume.told.clear();
         if let Some(p) = self.ptp.as_mut() {
             let _ = p.set_peers(&[]);
         }
