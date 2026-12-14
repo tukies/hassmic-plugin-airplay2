@@ -483,7 +483,6 @@ pub fn rebase_anchor_clock(a: Anchor, old_master_ns: u64, new_master_ns: u64, gm
     Some(Anchor { rtp: a.rtp, network_ns: n, clock_id: gm })
 }
 
-/// The PTP clockIdentity (EUI-64) of a MAC-style device id: aa:bb:cc:ff:fe:dd:ee:ff.
 /// Keep HERE beside the stored identity: it is this device's.
 fn keep_fingerprint(h: &mut dyn Host, here: &str) {
     if let Err(e) = h.store_put(IDENTITY_HOST_KEY, here.as_bytes()) {
@@ -491,6 +490,7 @@ fn keep_fingerprint(h: &mut dyn Host, here: &str) {
     }
 }
 
+/// The PTP clockIdentity (EUI-64) of a MAC-style device id: aa:bb:cc:ff:fe:dd:ee:ff.
 pub(crate) fn clock_id_of(device_id: &str) -> u64 {
     match info::parse_device_id(device_id) {
         Some([a, b, c, d, e, f]) => u64::from_be_bytes([a, b, c, 0xff, 0xfe, d, e, f]),

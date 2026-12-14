@@ -64,9 +64,10 @@ it is, and Echos with one name cannot be told apart in the AirPlay menu. The
 storage holds the receiver's AirPlay identity (its device ID and pairing keys). Each identity is bound to the Echo
 it was made on, by the Echo's node name in Home Assistant, so a copied one is not used: the Echo makes its own on
 its next start and logs `the stored identity (...) was made on another device and copied here; making a new one`.
-Renaming the Echo's node in Home Assistant also gives it a new identity once. Versions up to 0.1.1 did not bind the
-identity: Echos that got a copy from one of them keep sharing it after the update. To fix that, remove the plugin
-from each of those Echos and install it again (removing it deletes its storage).
+hassmic makes the node name from the Echo's model and Wi-Fi address (`echo-dot-3-5695c4`), so renaming the Echo in
+Home Assistant does not change it and the identity stays. Versions up to 0.1.1 did not bind the identity: Echos that
+got a copy from one of them keep sharing it after the update. To fix that, remove the plugin from each of those
+Echos and install it again (removing it deletes its storage).
 
 ### What it asks hassmic for
 
