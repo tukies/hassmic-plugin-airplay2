@@ -54,9 +54,19 @@ The Echo then appears in the AirPlay menu under its own name (or the name you se
 
 | Setting | Default | What it does |
 |---|---|---|
-| Name | empty | The name shown in the AirPlay menu. Empty means the Echo's own name. |
+| Name | empty | The name shown in the AirPlay menu. Empty means the Echo's own name, so each Echo shows its own. Set a name only on the Echo it is for (see below). |
 | Volume | Echo volume | **Echo volume**: the sender's volume sets the Echo's. **Software**: the samples are scaled and the Echo's volume stays as it is. **Ignore**: the sender's volume changes nothing. |
 | Latency | 0 ms | Added to the output delay (-500 to 500 ms), to line this Echo up with other speakers by ear. |
+
+**Copying the plugin to other Echos.** hassmic's **Copy plugins** copies the settings, and the storage too when you
+pick it. Leave **Name** empty before copying, or set it again on each Echo afterwards: a name you set is copied as
+it is, and Echos with one name cannot be told apart in the AirPlay menu. The
+storage holds the receiver's AirPlay identity (its device ID and pairing keys). Each identity is bound to the Echo
+it was made on, by the Echo's node name in Home Assistant, so a copied one is not used: the Echo makes its own on
+its next start and logs `the stored identity (...) was made on another device and copied here; making a new one`.
+Renaming the Echo's node in Home Assistant also gives it a new identity once. Versions up to 0.1.1 did not bind the
+identity: Echos that got a copy from one of them keep sharing it after the update. To fix that, remove the plugin
+from each of those Echos and install it again (removing it deletes its storage).
 
 ### What it asks hassmic for
 

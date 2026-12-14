@@ -127,6 +127,13 @@ mod imp {
 
         fn store_get(&mut self, key: &str) -> HostResult<Option<Vec<u8>>> { self.c.store_get(key).map_err(host_error) }
 
+        // the Echo's node name (WELCOME): Home Assistant knows each Echo by it, so no two of the owner's share it,
+        // and it stays through restarts and address changes (unlike the address, or the name the owner may set alike)
+        fn fingerprint(&self) -> Option<String> {
+            let node = self.c.info.node.trim();
+            (!node.is_empty()).then(|| node.to_string())
+        }
+
         fn store_put(&mut self, key: &str, value: &[u8]) -> HostResult<()> {
             // (Ok(false): the Echo takes no write now; the client writes the latest value when it does)
             self.c.store_put(key, value).map(|_| ()).map_err(host_error)

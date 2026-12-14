@@ -244,6 +244,13 @@ Revisions after review (2026-12):
   of replies the connection is not read: back-pressure), and all of them together at most 6 MiB (past it the one
   holding the most goes, never the principal). Log lines are held to 30 a minute (a count of the rest is logged).
   A stand-in identity made without randomness is never stored.
+- **Identity per device.** hassmic's "Copy plugins" may copy the plugin's storage to another Echo, and with it the
+  identity (`deviceid`, `pi`, the Ed25519 key): two receivers with one identity confuse senders. Beside `identity`
+  the receiver keeps `identity.host`, the `Host::fingerprint` of the device it was made on (hassmic: the Echo's node
+  name from WELCOME). A stored identity whose fingerprint is another device's is made anew (one log line); one kept
+  without a fingerprint (0.1.1 and before) is taken and bound to this device. The fingerprint is written after the
+  identity, never before, so a failed write cannot bind a copied identity to this device. A host with no fingerprint
+  (the standalone receiver) takes what is stored.
 
 Changes after the first iPhone test (2026-12-09: a real iPhone played to the standalone receiver on a Raspberry Pi 5;
 MUSIC_STATE only ever said "AirPlay" by the sender's name):

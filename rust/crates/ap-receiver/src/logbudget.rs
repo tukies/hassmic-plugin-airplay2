@@ -146,6 +146,9 @@ impl Host for Limited<'_> {
     fn store_put(&mut self, key: &str, value: &[u8]) -> HostResult<()> {
         self.h.store_put(key, value)
     }
+    fn fingerprint(&self) -> Option<String> {
+        self.h.fingerprint()
+    }
     fn watch(&mut self, fd: RawFd) {
         self.h.watch(fd)
     }
@@ -167,6 +170,9 @@ pub(crate) mod tests {
         pub lines: Vec<String>,
         pub tracing: bool,
         pub traces: Vec<String>,
+        /// what `store_put` kept
+        pub store: std::collections::HashMap<String, Vec<u8>>,
+        pub fingerprint: Option<String>,
     }
 
     impl Host for Logs {
@@ -212,11 +218,15 @@ pub(crate) mod tests {
         fn volume_set(&mut self, _: u8) -> HostResult<()> {
             Err(HostError::Unsupported)
         }
-        fn store_get(&mut self, _: &str) -> HostResult<Option<Vec<u8>>> {
-            Ok(None)
+        fn store_get(&mut self, key: &str) -> HostResult<Option<Vec<u8>>> {
+            Ok(self.store.get(key).cloned())
         }
-        fn store_put(&mut self, _: &str, _: &[u8]) -> HostResult<()> {
+        fn store_put(&mut self, key: &str, value: &[u8]) -> HostResult<()> {
+            self.store.insert(key.to_string(), value.to_vec());
             Ok(())
+        }
+        fn fingerprint(&self) -> Option<String> {
+            self.fingerprint.clone()
         }
         fn watch(&mut self, _: RawFd) {}
         fn unwatch(&mut self, _: RawFd) {}

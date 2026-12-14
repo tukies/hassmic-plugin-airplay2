@@ -32,6 +32,10 @@ use crate::volume;
 
 /// The storage key of the receiver's identity ([`Identity::to_bytes`]).
 pub const IDENTITY_KEY: &str = "identity";
+/// The storage key of the [`Host::fingerprint`] of the device the identity was made on (or first started on): an
+/// identity stored beside another device's fingerprint came with a copy of the storage, and is made anew, so two
+/// devices never announce one `deviceid` and `pi`.
+pub const IDENTITY_HOST_KEY: &str = "identity.host";
 /// net.announce's entries (the manifest's): `_airplay._tcp` and `_raop._tcp`, both on the RTSP port.
 pub const ANNOUNCE_AIRPLAY: u8 = 0;
 pub const ANNOUNCE_RAOP: u8 = 1;
@@ -480,6 +484,13 @@ pub fn rebase_anchor_clock(a: Anchor, old_master_ns: u64, new_master_ns: u64, gm
 }
 
 /// The PTP clockIdentity (EUI-64) of a MAC-style device id: aa:bb:cc:ff:fe:dd:ee:ff.
+/// Keep HERE beside the stored identity: it is this device's.
+fn keep_fingerprint(h: &mut dyn Host, here: &str) {
+    if let Err(e) = h.store_put(IDENTITY_HOST_KEY, here.as_bytes()) {
+        h.log(&format!("airplay: cannot keep the identity's device: {e:?}"));
+    }
+}
+
 pub(crate) fn clock_id_of(device_id: &str) -> u64 {
     match info::parse_device_id(device_id) {
         Some([a, b, c, d, e, f]) => u64::from_be_bytes([a, b, c, 0xff, 0xfe, d, e, f]),
@@ -560,9 +571,29 @@ impl Receiver {
     // ------------------------------------------------------------------------------------------------- start / stop
 
     fn load_identity(&mut self, h: &mut dyn Host) -> Identity {
+        let here = h.fingerprint().filter(|f| !f.is_empty());
         match h.store_get(IDENTITY_KEY) {
             Ok(Some(b)) => match Identity::from_bytes(&b) {
-                Some(i) => return i,
+                Some(i) => {
+                    let Some(here) = here.as_deref() else { return i };
+                    match h.store_get(IDENTITY_HOST_KEY) {
+                        Ok(Some(made)) if made == here.as_bytes() => return i,
+                        Ok(Some(_)) => h.log(&format!(
+                            "airplay: the stored identity ({}) was made on another device and copied here; making a new one",
+                            i.device_id
+                        )),
+                        // kept before identities were bound to their device: this device's from now on
+                        Ok(None) => {
+                            keep_fingerprint(h, here);
+                            return i;
+                        }
+                        // (it cannot be told: kept, as it was before)
+                        Err(e) => {
+                            h.log(&format!("airplay: storage: {e:?}; the identity's device is not checked"));
+                            return i;
+                        }
+                    }
+                }
                 None => h.log("airplay: the stored identity does not read; making a new one"),
             },
             Ok(None) => {}
@@ -581,8 +612,14 @@ impl Receiver {
             }
             return Identity::from_parts("02:00:00:00:00:01".into(), "aa5d2f0c-6a5e-4f53-9a4e-0d4a2a1b3c4d".into(), seed);
         };
-        if let Err(e) = h.store_put(IDENTITY_KEY, &id.to_bytes()) {
-            h.log(&format!("airplay: cannot keep the identity: {e:?}"));
+        match h.store_put(IDENTITY_KEY, &id.to_bytes()) {
+            // (after the identity, never before: a fingerprint kept beside the copied identity would make it ours)
+            Ok(()) => {
+                if let Some(here) = here {
+                    keep_fingerprint(h, &here);
+                }
+            }
+            Err(e) => h.log(&format!("airplay: cannot keep the identity: {e:?}")),
         }
         id
     }
@@ -2057,5 +2094,109 @@ mod tests {
         assert!(master_to_local(Some(&c), &followed, 0xA0A0, old).is_none());
         // a timeline never followed maps through the current master, as shairport-sync does
         assert!(master_to_local(Some(&c), &followed, 0xDEAD, b.master_at(t0 + 700 * S)).is_some());
+    }
+
+    // ------------------------------------------------------------------------------------- the identity's device
+
+    fn rx() -> Receiver {
+        Receiver::new(Config {
+            name: "t".into(),
+            volume_mode: VolumeMode::Ignore,
+            latency_offset_ms: 0,
+            rtsp_entry: 0,
+            event_entry: 1,
+            data_entry: 2,
+            rc_entry: None,
+            rt_data_udp: 0,
+            rt_control_udp: 1,
+        })
+    }
+
+    /// A host on the device FINGERPRINT, its storage empty.
+    fn on(fingerprint: Option<&str>) -> Logs {
+        Logs { fingerprint: fingerprint.map(str::to_string), ..Logs::default() }
+    }
+
+    fn stored(h: &Logs) -> Identity {
+        Identity::from_bytes(h.store.get(IDENTITY_KEY).expect("an identity is stored")).expect("it reads")
+    }
+
+    fn host_key(h: &Logs) -> Option<&[u8]> {
+        h.store.get(IDENTITY_HOST_KEY).map(Vec::as_slice)
+    }
+
+    #[test]
+    fn a_fresh_store_gets_an_identity_bound_to_its_device() {
+        let mut h = on(Some("kitchen-echo"));
+        let id = rx().load_identity(&mut h);
+        assert_eq!(stored(&h).device_id, id.device_id);
+        assert_eq!(stored(&h).public_key(), id.public_key());
+        assert_eq!(host_key(&h), Some(&b"kitchen-echo"[..]));
+        assert!(h.lines.is_empty(), "{:?}", h.lines);
+    }
+
+    #[test]
+    fn a_restart_on_the_same_device_keeps_the_identity() {
+        let mut h = on(Some("kitchen-echo"));
+        let first = rx().load_identity(&mut h);
+        let again = rx().load_identity(&mut h);
+        assert_eq!(again.device_id, first.device_id);
+        assert_eq!(again.pi, first.pi);
+        assert_eq!(again.public_key(), first.public_key());
+        assert_eq!(host_key(&h), Some(&b"kitchen-echo"[..]));
+        assert!(h.lines.is_empty(), "{:?}", h.lines);
+    }
+
+    #[test]
+    fn an_identity_copied_from_another_device_is_made_anew() {
+        let mut kitchen = on(Some("kitchen-echo"));
+        let theirs = rx().load_identity(&mut kitchen);
+        // "Copy plugins": the bedroom Echo gets the kitchen's storage as it is
+        let mut bedroom = Logs { store: kitchen.store.clone(), ..on(Some("bedroom-echo")) };
+        let ours = rx().load_identity(&mut bedroom);
+        assert_ne!(ours.device_id, theirs.device_id);
+        assert_ne!(ours.pi, theirs.pi);
+        assert_ne!(ours.public_key(), theirs.public_key());
+        assert_eq!(stored(&bedroom).device_id, ours.device_id);
+        assert_eq!(host_key(&bedroom), Some(&b"bedroom-echo"[..]));
+        assert_eq!(bedroom.lines.len(), 1, "{:?}", bedroom.lines);
+        assert!(bedroom.lines[0].contains("made on another device"), "{:?}", bedroom.lines);
+        assert!(bedroom.lines[0].contains(&theirs.device_id), "{:?}", bedroom.lines);
+        // and it stays the bedroom's from then on
+        let again = rx().load_identity(&mut bedroom);
+        assert_eq!(again.device_id, ours.device_id);
+        assert_eq!(bedroom.lines.len(), 1, "{:?}", bedroom.lines);
+        // the kitchen's own is untouched
+        assert_eq!(rx().load_identity(&mut kitchen).device_id, theirs.device_id);
+    }
+
+    #[test]
+    fn an_identity_kept_before_fingerprints_stays_and_is_bound_to_its_device() {
+        // what 0.1.1 kept: the identity alone
+        let old = Identity::try_generate().unwrap();
+        let mut h = on(Some("office-echo"));
+        h.store.insert(IDENTITY_KEY.into(), old.to_bytes());
+        let id = rx().load_identity(&mut h);
+        assert_eq!(id.device_id, old.device_id);
+        assert_eq!(id.pi, old.pi);
+        assert_eq!(id.public_key(), old.public_key());
+        assert_eq!(host_key(&h), Some(&b"office-echo"[..]));
+        assert!(h.lines.is_empty(), "{:?}", h.lines);
+        // and is checked from then on: a copy of it made now is made anew elsewhere
+        let mut other = Logs { store: h.store.clone(), ..on(Some("bedroom-echo")) };
+        assert_ne!(rx().load_identity(&mut other).device_id, old.device_id);
+    }
+
+    #[test]
+    fn a_host_that_cannot_tell_its_device_keeps_what_is_stored() {
+        let mut h = on(None);
+        let first = rx().load_identity(&mut h);
+        assert_eq!(host_key(&h), None);
+        // a store with another device's fingerprint beside it is taken as it is: there is nothing to compare with
+        h.store.insert(IDENTITY_HOST_KEY.into(), b"kitchen-echo".to_vec());
+        assert_eq!(rx().load_identity(&mut h).device_id, first.device_id);
+        // and an empty fingerprint is none
+        let mut e = Logs { store: h.store.clone(), ..on(Some("")) };
+        assert_eq!(rx().load_identity(&mut e).device_id, first.device_id);
     }
 }

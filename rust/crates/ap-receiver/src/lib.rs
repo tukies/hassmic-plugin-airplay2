@@ -25,4 +25,4 @@ mod trace;
 pub mod volume;
 
 pub use logbudget::{LOG_BURST, LOG_REFILL_US};
-pub use receiver::{Config, Receiver, VolumeMode, IDENTITY_KEY};
+pub use receiver::{Config, Receiver, VolumeMode, IDENTITY_HOST_KEY, IDENTITY_KEY};

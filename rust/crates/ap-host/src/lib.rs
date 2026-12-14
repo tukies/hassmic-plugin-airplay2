@@ -97,6 +97,12 @@ pub trait Host {
 
     fn store_get(&mut self, key: &str) -> HostResult<Option<Vec<u8>>>;
     fn store_put(&mut self, key: &str, value: &[u8]) -> HostResult<()>;
+    /// What tells this device from another that may hold a copy of the plugin's storage (hassmic copies it from one
+    /// Echo to another on "Copy plugins"), the same across restarts and address changes: hassmic's node name for
+    /// the Echo. None (the default): the host cannot tell, and what is stored is taken as this device's.
+    fn fingerprint(&self) -> Option<String> {
+        None
+    }
 
     /// poll FD for reading: `Receiver::readable(fd)` runs when it has something. `unwatch` before closing it
     fn watch(&mut self, fd: RawFd);
