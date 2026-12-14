@@ -98,6 +98,27 @@ const MUSIC_LINGER_US: u64 = 5_000_000;
 /// Opening the output again after hassmic said BUSY: our own stream before is still ending (MUSIC_CLOSE lets what
 /// was written play out; plugin.c `mstream_thread`).
 const MUSIC_BUSY_RETRY_US: u64 = 150_000;
+/// hassmic's MUSIC_OPEN: ten in any minute (plugin.c `MOPEN_MINUTE`, successful opens only), then LIMIT.
+const MUSIC_OPENS_PER_MINUTE: usize = 10;
+const MUSIC_OPEN_WINDOW_US: u64 = 60_000_000;
+/// After the sender pauses (rate 0, an immediate flush: a pause, a seek, a skip) the output goes on writing silence
+/// this long before it says PAUSED. Play back within it (a seek or a skip plays again in well under a second) goes on
+/// in the same output: no MUSIC_CLOSE / MUSIC_OPEN, nothing of it dropped by hassmic, the frames counted on both
+/// sides still the same. Saying PAUSED at once made every seek, skip and pause cost one of hassmic's ten opens a
+/// minute, and the eleventh left the speaker silent until the minute was over.
+pub(crate) const SENDER_PAUSE_GRACE_US: u64 = 3_000_000;
+/// Past the grace the output still goes on (silence, PLAYING) while fewer than this many opens would be left this
+/// minute: playing again then needs none (hassmic's own pauses and a change of format keep the rest).
+const MUSIC_OPENS_KEPT_FREE: usize = 2;
+/// A realtime stream the sender paused whose audio still comes this long after the pause plays again:
+/// shairport-sync never stops a realtime stream on rate 0 (only its anchor is reset until the next sync packet),
+/// and more than the realtime latency (~2 s) after the pause no packet is one sent before it.
+const RT_GOES_ON_US: u64 = 2_500_000;
+/// Nothing heard this long after the sender started to play: one log line says why (issue #2).
+const NO_SOUND_AFTER_US: u64 = 8_000_000;
+/// The output ended before hassmic ever reported where it was (it could not open the speaker): opened again, at
+/// most this many times in a row, before it is taken for another source's (paused, the sender asked to pause).
+const MUSIC_START_RETRIES: u32 = 2;
 /// Every RTSP connection's buffers together, at most (hassmic holds the plugin to its manifest's memory_mb as
 /// RLIMIT_AS, and a failed allocation aborts): past it, the connection holding the most goes (never the principal).
 pub(crate) const CONN_BUDGET: usize = 6 * 1024 * 1024;
@@ -185,6 +206,10 @@ pub(crate) struct Music {
     pub state: MusicState,
     pub title: String,
     pub artist: String,
+    /// a MUSIC_POS came for this stream (hassmic's thread runs: it opened the speaker)
+    pub pos_seen: bool,
+    /// the frames of the last MUSIC_POS
+    pub last_pos_frames: u64,
     scratch: Vec<i16>,
 }
 
@@ -433,6 +458,12 @@ pub struct Receiver {
     pub(crate) music_retry_us: Option<u64>,
     /// no stream: the output open and playing silence until then, for the next stream (MUSIC_LINGER_US)
     pub(crate) music_linger_until: Option<u64>,
+    /// when our last MUSIC_OPENs succeeded (newest last, at most MUSIC_OPENS_PER_MINUTE): hassmic's ten a minute
+    pub(crate) music_opens: VecDeque<u64>,
+    /// outputs in a row that ended before hassmic reported where they were
+    pub(crate) music_start_failures: u32,
+    /// when `tick` last ran (`next_wakeup_us` has no clock of its own)
+    pub(crate) last_tick_us: u64,
     /// hassmic's PAUSE (or STOP) silenced the output, or another source took the speaker; RESUME lifts it, as does
     /// the sender starting to play again (rate 0 to 1, a new stream)
     pub(crate) user_paused: bool,
@@ -527,6 +558,9 @@ impl Receiver {
             music: None,
             music_retry_us: None,
             music_linger_until: None,
+            music_opens: VecDeque::new(),
+            music_start_failures: 0,
+            last_tick_us: 0,
             user_paused: false,
             title: None,
             artist: None,
@@ -923,6 +957,7 @@ impl Receiver {
             return;
         }
         let now = h.now_us();
+        self.last_tick_us = now;
         let ptp_due = self.ptp.as_ref().and_then(|p| p.next_wakeup_ns()).is_some_and(|t| t / 1000 <= now);
         if now >= self.next_ptp_tick_us || ptp_due {
             if let Some(p) = self.ptp.as_mut() {
@@ -982,7 +1017,11 @@ impl Receiver {
         self.note_pending_out(now);
         let retry = self.music.is_none() && self.music_retry_us.is_some_and(|t| t <= now);
         let linger_over = self.music_linger_until.is_some_and(|t| t <= now);
-        if retry || linger_over {
+        // a held output whose grace ended, or whose open is affordable again, says PAUSED now
+        let hold_over = self.music.as_ref().is_some_and(|m| m.state == MusicState::Playing)
+            && self.stream.as_ref().is_some_and(|s| s.paused_by_sender)
+            && !self.holds_output(now);
+        if retry || linger_over || hold_over {
             if retry {
                 self.music_retry_us = None;
             }
@@ -995,7 +1034,57 @@ impl Receiver {
         if now >= self.next_housekeeping_us {
             self.next_housekeeping_us = now.saturating_add(HOUSEKEEPING_US);
             self.flush_stream_log(h);
+            self.check_no_sound(h, now);
         }
+    }
+
+    /// The sender plays and nothing has been heard for [`NO_SOUND_AFTER_US`]: one line with what stands between its
+    /// packets and the speaker (each play once), so that a field log says why a stream is silent.
+    fn check_no_sound(&mut self, h: &mut dyn Host, now: u64) {
+        let user_paused = self.user_paused;
+        let Some(s) = self.stream.as_ref() else { return };
+        let Some(since) = s.play_since_us else { return };
+        if s.no_sound_logged || s.paused_by_sender || user_paused || now < since.saturating_add(NO_SOUND_AFTER_US) {
+            return;
+        }
+        if s.player.stats().played_frames > s.played_at_play {
+            return;
+        }
+        let kind = if s.kind == crate::stream::Kind::Realtime { "realtime" } else { "buffered" };
+        let format = s.decoder_format().map_or_else(
+            || "no decoder yet".to_string(),
+            |f| format!("{:?} {} Hz {} ch", f.codec, f.sample_rate, f.channels),
+        );
+        let st = s.stats;
+        let ptp = self.ptp.as_ref();
+        let master = ptp.and_then(|p| p.master()).map_or_else(|| "none".to_string(), |m| format!("{:016x}", m.clock_id));
+        let anchor = match s.player.anchor() {
+            None => "none".to_string(),
+            Some(a) => {
+                let maps = master_to_local(ptp, &self.followed_clocks, a.clock_id, a.network_ns).is_some();
+                format!("on {:016x}{}", a.clock_id, if maps { "" } else { " (not on a clock we follow)" })
+            }
+        };
+        let output = match self.music.as_ref() {
+            None if self.music_retry_us.is_some() => "not open (trying again)".to_string(),
+            None => "not open".to_string(),
+            Some(m) if !m.pos_seen => format!("{:?}, no MUSIC_POS yet", m.state),
+            Some(m) => format!("{:?}, MUSIC_POS {} frames", m.state, m.last_pos_frames),
+        };
+        let line = format!(
+            "airplay: no sound {} s after play: {kind} stream, {format}; {} packets, {} decoded, {} late, {} undecodable, \
+             {} buffered frames; anchor {anchor}; PTP master {master}; output {output}",
+            now.saturating_sub(since) / 1_000_000,
+            st.packets,
+            st.decoded,
+            st.late,
+            st.undecodable(),
+            s.player.buffered_frames(),
+        );
+        if let Some(s) = self.stream.as_mut() {
+            s.no_sound_logged = true;
+        }
+        h.log(&line);
     }
 
     /// Replies still wait for their sockets: try again a little later (not at once: the peer is not reading).
@@ -1026,6 +1115,9 @@ impl Receiver {
             t = t.min(w);
         }
         if let Some(w) = self.music_linger_until {
+            t = t.min(w);
+        }
+        if let Some(w) = self.output_hold_due_us() {
             t = t.min(w);
         }
         if let Some(w) = self.out_retry_us {
@@ -1512,13 +1604,54 @@ impl Receiver {
 
     // ------------------------------------------------------------------------------------------------- output
 
-    /// The state the output should be in.
-    fn wanted_state(&self) -> MusicState {
+    /// The state the output should be in at NOW.
+    fn wanted_state(&self, now: u64) -> MusicState {
         match &self.stream {
             None => MusicState::Stopped,
-            Some(s) if self.user_paused || s.paused_by_sender => MusicState::Paused,
+            Some(_) if self.user_paused => MusicState::Paused,
+            Some(s) if s.paused_by_sender && !self.holds_output(now) => MusicState::Paused,
             Some(_) => MusicState::Playing,
         }
+    }
+
+    /// The sender paused and the output still goes on (PLAYING, writing silence): within [`SENDER_PAUSE_GRACE_US`]
+    /// of the pause, or while playing again after PAUSED would need one of the last [`MUSIC_OPENS_KEPT_FREE`] opens
+    /// of this minute.
+    fn holds_output(&self, now: u64) -> bool {
+        let Some(s) = self.stream.as_ref().filter(|s| s.paused_by_sender) else { return false };
+        let playing = self.music.as_ref().is_some_and(|m| m.state == MusicState::Playing && (m.rate, m.channels) == s.output_format());
+        if !playing {
+            return false;
+        }
+        let in_grace = s.paused_at_us.is_some_and(|t| now < t.saturating_add(SENDER_PAUSE_GRACE_US));
+        in_grace || self.music_opens_left(now) <= MUSIC_OPENS_KEPT_FREE
+    }
+
+    /// MUSIC_OPENs hassmic still allows in the minute up to NOW (by our own count of the ones that succeeded).
+    pub(crate) fn music_opens_left(&self, now: u64) -> usize {
+        let used = self.music_opens.iter().filter(|&&t| now < t.saturating_add(MUSIC_OPEN_WINDOW_US)).count();
+        MUSIC_OPENS_PER_MINUTE.saturating_sub(used)
+    }
+
+    /// When the next MUSIC_OPEN is allowed again, if all of this minute's are used.
+    fn music_open_frees_at(&self, now: u64) -> Option<u64> {
+        if self.music_opens.len() < MUSIC_OPENS_PER_MINUTE {
+            return None;
+        }
+        let oldest = *self.music_opens.front()?;
+        let at = oldest.saturating_add(MUSIC_OPEN_WINDOW_US);
+        (at > now).then_some(at)
+    }
+
+    /// When an output that goes on after the sender's pause is to be looked at again: the end of the grace, or (held
+    /// for the opens) when the next of this minute's opens is a minute old; the first of them after the last tick.
+    fn output_hold_due_us(&self) -> Option<u64> {
+        let s = self.stream.as_ref().filter(|s| s.paused_by_sender)?;
+        self.music.as_ref().filter(|m| m.state == MusicState::Playing)?;
+        let after = self.last_tick_us;
+        let grace_end = s.paused_at_us.map(|t| t.saturating_add(SENDER_PAUSE_GRACE_US));
+        let opens_free = self.music_opens.iter().map(|t| t.saturating_add(MUSIC_OPEN_WINDOW_US));
+        grace_end.into_iter().chain(opens_free).filter(|&t| t > after).min()
     }
 
     /// Bring the output (hassmic's music stream) in line with the stream and what it should do, and tell the host
@@ -1527,6 +1660,9 @@ impl Receiver {
     /// - no stream: an output that plays stays open while it lingers after a TEARDOWN of the streams (silence),
     ///   any other closes (STOPPED);
     /// - open at another rate or channel count: opened anew;
+    /// - the sender paused (rate 0, an immediate flush): it goes on PLAYING, writing silence, for
+    ///   [`SENDER_PAUSE_GRACE_US`], and past that while playing again would need one of the last opens of the minute
+    ///   ([`Receiver::holds_output`]); play back by then goes on in it, nothing reopened;
     /// - to play again after it said PAUSED (or was paused by hassmic): opened anew. hassmic drops what it reads
     ///   while it is not PLAYING (PROTOCOL.md "Music"; plugin.c `mstream_thread`), up to the socket's 32 kB, and
     ///   MUSIC_POS does not count it, so the frames we count and the frames it plays no longer match; a new stream
@@ -1545,7 +1681,7 @@ impl Receiver {
             return;
         };
         self.music_linger_until = None;
-        let want = self.wanted_state();
+        let want = self.wanted_state(now);
         let reopen = self
             .music
             .as_ref()
@@ -1592,6 +1728,8 @@ impl Receiver {
                     state: MusicState::Playing,
                     title: String::new(),
                     artist: String::new(),
+                    pos_seen: false,
+                    last_pos_frames: 0,
                     scratch: Vec::new(),
                 });
                 if let Some(s) = self.stream.as_mut() {
@@ -1599,11 +1737,26 @@ impl Receiver {
                     s.output_changed = false;
                 }
                 self.music_retry_us = None;
-                h.log(&format!("airplay: output open, {rate} Hz, {ch} ch"));
+                let now = h.now_us();
+                if self.music_opens.len() >= MUSIC_OPENS_PER_MINUTE {
+                    self.music_opens.pop_front();
+                }
+                self.music_opens.push_back(now);
+                h.log(&format!("airplay: output open, {rate} Hz, {ch} ch ({} more this minute)", self.music_opens_left(now)));
             }
             Err(HostError::Busy) => {
                 // our own stream before is still playing out what was written: it ends within a moment
                 self.music_retry_us = Some(h.now_us().saturating_add(MUSIC_BUSY_RETRY_US));
+            }
+            Err(HostError::Limit) => {
+                // ten opens a minute (or four music plugins): again once the oldest of ours is a minute old
+                let now = h.now_us();
+                let at = self.music_open_frees_at(now).map_or(now.saturating_add(MUSIC_RETRY_US), |t| t.saturating_add(50_000));
+                h.log(&format!(
+                    "airplay: cannot open the output ({rate} Hz, {ch} ch): hassmic allows ten a minute; again in {:.1} s",
+                    at.saturating_sub(now) as f64 / 1e6
+                ));
+                self.music_retry_us = Some(at);
             }
             Err(e) => {
                 h.log(&format!("airplay: cannot open the output ({rate} Hz, {ch} ch): {e:?}"));
@@ -1625,7 +1778,7 @@ impl Receiver {
     /// Tell the host the state and what plays, when either changed (hassmic's client keeps MUSIC_STATE to its five a
     /// second itself, the latest only).
     pub(crate) fn sync_music_state(&mut self, h: &mut dyn Host) {
-        let state = self.wanted_state();
+        let state = self.wanted_state(h.now_us());
         let title = self.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "AirPlay".to_string());
         let artist = self.artist.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| self.client_name.clone());
         let Some(m) = self.music.as_mut() else { return };
@@ -1692,6 +1845,20 @@ impl Receiver {
             made = made.saturating_add(n);
         };
         if broken {
+            let started = self.music.as_ref().is_some_and(|m| m.pos_seen);
+            if !started && self.music_start_failures < MUSIC_START_RETRIES {
+                // hassmic's thread for the stream ended before its first MUSIC_POS: it could not open the speaker
+                // (plugin.c mstream_thread: a failed plug_open ends the stream at once). Not another source's
+                // doing: opened again in a moment, without pausing the sender
+                self.music_start_failures = self.music_start_failures.saturating_add(1);
+                h.log("airplay: the output ended before it played (the speaker did not open?): opening it again");
+                if let Some(m) = self.music.take() {
+                    drop(m);
+                    h.music_close();
+                }
+                self.music_retry_us = Some(h.now_us().saturating_add(MUSIC_RETRY_US));
+                return;
+            }
             // another source took the speaker (another plugin opened a stream: ours ends, its writes fail with EPIPE,
             // PROTOCOL.md "Music"), or the host closed it. That is the owner's choice: we do not take the speaker
             // back on our own (an open would), but stay paused, and ask the sender to pause, until the sender or
@@ -1715,6 +1882,9 @@ impl Receiver {
     /// MUSIC_POS: where the output is.
     pub fn music_pos(&mut self, _h: &mut dyn Host, frames: u64, at_us: u64, queued_us: u32) {
         let Some(m) = self.music.as_mut() else { return };
+        m.pos_seen = true;
+        m.last_pos_frames = frames;
+        self.music_start_failures = 0;
         if frames <= m.base {
             return;
         }
@@ -1799,6 +1969,8 @@ impl Receiver {
     fn rt_data_readable(&mut self, h: &mut dyn Host) {
         let mut buf = vec![0u8; 2048];
         let mut resends = Vec::new();
+        let deciphered = |s: &Stream| s.stats.packets.saturating_sub(s.stats.decrypt_errors);
+        let deciphered_before = self.stream.as_ref().map_or(0, deciphered);
         for _ in 0..UDP_DATAGRAMS_PER_EVENT {
             let Some(u) = self.rt_data.as_ref() else { return };
             match u.sock.recv_from(&mut buf) {
@@ -1829,11 +2001,31 @@ impl Receiver {
                 let _ = h.udp_sendto(c.handle, *r.to.ip(), r.to.port(), &req);
             }
         }
+        // a realtime stream the sender paused (rate 0) whose audio (packets sealed with its key) still comes well
+        // after the pause: the sender plays it (shairport-sync never stops a realtime stream on rate 0; a sender
+        // that never says rate 1 again would otherwise stay silent here). Its next sync packet anchors it.
+        let now = h.now_us();
+        let goes_on = self.stream.as_ref().is_some_and(|s| {
+            s.kind == crate::stream::Kind::Realtime
+                && s.paused_by_sender
+                && deciphered(s) > deciphered_before
+                && s.paused_at_us.is_some_and(|t| now >= t.saturating_add(RT_GOES_ON_US))
+        });
+        if goes_on {
+            if let Some(s) = self.stream.as_mut() {
+                s.sender_plays(now);
+                let anchor = s.anchor;
+                s.set_anchor(anchor, true);
+            }
+            h.log("airplay: the sender's realtime audio goes on after its pause: playing");
+            self.update_output(h);
+        }
         self.after_audio(h);
     }
 
     fn rt_control_readable(&mut self, h: &mut dyn Host) {
         let mut buf = vec![0u8; 2048];
+        let mut resumed = false;
         for _ in 0..UDP_DATAGRAMS_PER_EVENT {
             let Some(u) = self.rt_control.as_ref() else { return };
             match u.sock.recv_from(&mut buf) {
@@ -1850,8 +2042,27 @@ impl Receiver {
                         continue;
                     };
                     if let Some(sync) = ap_audio::parse_realtime_sync(data) {
-                        let playing = s.play_enabled;
-                        s.set_anchor(Some(sync.anchor()), playing);
+                        // the first sync packet after a (re)start (bit 0x10): the sender plays, whatever it said
+                        if sync.sentinel && s.paused_by_sender {
+                            s.sender_plays(now_us);
+                            resumed = true;
+                        }
+                        let playing = s.play_enabled || resumed;
+                        let a = sync.anchor();
+                        s.set_anchor(Some(a), playing);
+                        if !s.sync_logged {
+                            s.sync_logged = true;
+                            let maps = master_to_local(ptp, followed, a.clock_id, a.network_ns).is_some();
+                            let m = ptp.and_then(|p| p.master()).map_or_else(|| "none yet".to_string(), |m| format!("{:016x}", m.clock_id));
+                            h.log(&format!(
+                                "airplay: realtime anchor (rtp {} at {}.{:09} on {:016x}{}; PTP master {m})",
+                                a.rtp,
+                                a.network_ns / 1_000_000_000,
+                                a.network_ns % 1_000_000_000,
+                                a.clock_id,
+                                if maps { "" } else { ", not on a clock we follow yet" }
+                            ));
+                        }
                     } else if let Some(inner) = ap_audio::realtime_resent(data) {
                         let m2l = |c: u64, m: u64| master_to_local(ptp, followed, c, m);
                         let _ = s.realtime_packet(inner, true, now_ns, now_us, &m2l);
@@ -1861,6 +2072,10 @@ impl Receiver {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
+        }
+        if resumed {
+            h.log("airplay: the sender's realtime stream starts again: playing");
+            self.update_output(h);
         }
         self.after_audio(h);
     }

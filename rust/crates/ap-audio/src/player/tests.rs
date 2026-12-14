@@ -545,6 +545,9 @@ fn forget_position_relearns_after_a_stall() {
     p.on_pos(100, 600_000, 0);
     p.fill(600_000, &m2l, &mut out, 1000);
     assert_eq!(p.written_frames(), 1000);
+    // (the output's frame 0 plays at 0.5 s, the anchor's at 1.0 s: the 500 frames of silence before it are not
+    // audio played)
+    assert_eq!(p.stats().played_frames, 500);
     // the output stalled for 2 s: the next written frame (1000) plays at 4.0 s, not at 1.5 s
     p.forget_position();
     out.clear();
@@ -557,6 +560,7 @@ fn forget_position_relearns_after_a_stall() {
     assert_eq!(out.len(), 100);
     assert!(out.iter().all(|&s| s == 1), "audio once the new position is known: {:?}", &out[..10]);
     assert!(p.is_running());
+    assert_eq!(p.stats().played_frames, 600);
 }
 
 /// MUSIC_POS from one of hassmic's Android boards: counted in 20 ms slots, read when a slot came back, so +-8 ms of

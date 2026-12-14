@@ -39,6 +39,10 @@ struct Mock {
     music_closes: usize,
     /// the next this many MUSIC_OPENs answer BUSY (hassmic still ends the stream before)
     music_busy: u32,
+    /// MUSIC_OPEN answers LIMIT (ten a minute used)
+    music_limit: bool,
+    /// MUSIC_OPENs asked for, whatever the answer
+    music_open_tries: u32,
     volumes: Vec<u8>,
     volume_busy: bool,
     /// when each of `volumes` was set
@@ -111,12 +115,16 @@ impl Host for Mock {
         Ok(())
     }
     fn music_open(&mut self, rate: u32, channels: u8) -> HostResult<RawFd> {
+        self.music_open_tries += 1;
         if self.music.is_some() {
             return Err(HostError::Busy);
         }
         if self.music_busy > 0 {
             self.music_busy -= 1;
             return Err(HostError::Busy);
+        }
+        if self.music_limit {
+            return Err(HostError::Limit);
         }
         let (ours, theirs) = UnixStream::pair().map_err(|_| HostError::Failed)?;
         ours.set_nonblocking(true).map_err(|_| HostError::Failed)?;
@@ -1066,9 +1074,11 @@ fn metadata_and_music_commands() {
     let cmd = ev_read(&mut ev, &mut ev_cipher).expect("next");
     assert_eq!(get_u64(&plist::from_bytes::<Value>(&cmd.body).unwrap(), "modernMediaRemoteCommand"), Some(4));
 
-    // the sender pauses: PAUSED; plays again: PLAYING
+    // the sender pauses: PAUSED once the grace is over; plays again: PLAYING
     let r = c.plist_request(&mut rig, "SETRATEANCHORTIME", "rtsp://x/1", &dict(vec![("rate", uint(0))]));
     assert_eq!(r.status, 200);
+    assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Playing), "silence for a moment");
+    rig.advance(GRACE_US + 100_000);
     assert_eq!(rig.h.music_states.last().map(|s| s.0), Some(MusicState::Paused));
     let anchor = dict(vec![
         ("networkTimeSecs", uint(1000)),
@@ -1163,6 +1173,127 @@ fn realtime_stream_anchors_and_asks_for_what_went_missing() {
     rig.rx.music_writable(&mut rig.h, fd);
     let mut got = vec![0u8; 1 << 20];
     assert!(rig.h.music.as_mut().unwrap().read(&mut got).unwrap() > 0);
+}
+
+/// A realtime stream on the rig: (data fd, data port, control fd, control port, the sender's control socket, key).
+fn realtime_rig(rig: &mut Rig, c: &mut Client) -> (RawFd, u16, RawFd, u16, UdpSocket, [u8; 32]) {
+    let (data_fd, data_port) = rig.fd_of_udp(0);
+    let (ctl_fd, ctl_port) = rig.fd_of_udp(1);
+    let sender_ctl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sender_ctl_port = sender_ctl.local_addr().unwrap().port();
+    c.pair(rig);
+    c.setup_session(rig, "g");
+    let key = [5u8; 32];
+    let st = dict(vec![
+        ("type", uint(96)),
+        ("ct", uint(2)),
+        ("sr", uint(44100)),
+        ("spf", uint(352)),
+        ("shk", Value::Data(key.to_vec())),
+        ("controlPort", uint(u64::from(sender_ctl_port))),
+    ]);
+    c.setup_stream(rig, st);
+    (data_fd, data_port, ctl_fd, ctl_port, sender_ctl, key)
+}
+
+fn sync_packet(first: bool) -> Vec<u8> {
+    let mut sync = vec![if first { 0x90 } else { 0x80 }, 0xD7, 0, 4];
+    sync.extend_from_slice(&88200u32.to_be_bytes());
+    sync.extend_from_slice(&5_000_000_000u64.to_be_bytes());
+    sync.extend_from_slice(&(88200u32 + 77175).to_be_bytes());
+    sync.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+    sync
+}
+
+#[test]
+fn a_realtime_stream_paused_by_the_sender_plays_again_when_its_audio_goes_on() {
+    // shairport-sync never stops a realtime stream on rate 0 (only its anchor is reset until the next sync packet):
+    // a sender that pauses one and never says rate 1 again must not leave the speaker silent for good
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    let (data_fd, data_port, ctl_fd, ctl_port, sender_ctl, key) = realtime_rig(&mut rig, &mut c);
+    let data_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let send = |rig: &mut Rig, seq: u16| {
+        data_sender.send_to(&sealed_rtp(&key, seq, u32::from(seq) * 352, &[0xAB; 64]), (Ipv4Addr::LOCALHOST, data_port)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        rig.pump(data_fd);
+    };
+    send(&mut rig, 1);
+    rate(&mut c, &mut rig, 0);
+    // what was on its way when it paused does not undo the pause
+    rig.advance(200_000);
+    send(&mut rig, 2);
+    rig.advance(GRACE_US);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    // nothing comes for a while; then its audio goes on: it plays
+    rig.advance(5_000_000);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    send(&mut rig, 3);
+    assert!(rig.h.logs.iter().any(|l| l.contains("realtime audio goes on after its pause")), "{:?}", rig.h.logs);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    assert_eq!(rig.h.music_opens.len(), 2, "opened anew after PAUSED");
+
+    // a sync packet marked as the first after a (re)start plays it at once
+    rate(&mut c, &mut rig, 0);
+    rig.advance(GRACE_US + 100_000);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    sender_ctl.send_to(&sync_packet(false), (Ipv4Addr::LOCALHOST, ctl_port)).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    rig.pump(ctl_fd);
+    assert_eq!(state(&rig), Some(MusicState::Paused), "an ordinary sync packet does not");
+    sender_ctl.send_to(&sync_packet(true), (Ipv4Addr::LOCALHOST, ctl_port)).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    rig.pump(ctl_fd);
+    assert!(rig.h.logs.iter().any(|l| l.contains("realtime stream starts again")), "{:?}", rig.h.logs);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn a_silent_stream_says_why_in_the_log() {
+    // issue #2: "volume control but no sound" (a realtime stream from Spotify). Eight seconds of play with nothing
+    // heard: one line with the packets, the anchor, the PTP master and the output
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    let (data_fd, data_port, ctl_fd, ctl_port, sender_ctl, key) = realtime_rig(&mut rig, &mut c);
+    assert!(rig.h.logs.iter().any(|l| l.contains("a realtime stream (type 96) from 127.0.0.1")), "{:?}", rig.h.logs);
+    sender_ctl.send_to(&sync_packet(true), (Ipv4Addr::LOCALHOST, ctl_port)).unwrap();
+    let data_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    for seq in 1..=3u16 {
+        data_sender.send_to(&sealed_rtp(&key, seq, u32::from(seq) * 352, &[0xAB; 64]), (Ipv4Addr::LOCALHOST, data_port)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    rig.pump(ctl_fd);
+    rig.pump(data_fd);
+    assert!(
+        rig.h.logs.iter().any(|l| l.contains("realtime anchor (rtp 77175 at 5.000000000 on 1122334455667788, not on a clock we follow yet; PTP master none yet)")),
+        "{:?}",
+        rig.h.logs
+    );
+    for _ in 0..7 {
+        rig.advance(1_000_000);
+    }
+    assert!(!rig.h.logs.iter().any(|l| l.contains("no sound")), "not before 8 s");
+    rig.advance(1_100_000);
+    let lines: Vec<&String> = rig.h.logs.iter().filter(|l| l.contains("no sound")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", rig.h.logs);
+    let l = lines[0];
+    for part in [
+        "realtime stream, Alac 44100 Hz 2 ch",
+        "3 packets, 0 decoded",
+        "3 undecodable",
+        "anchor on 1122334455667788 (not on a clock we follow)",
+        "PTP master none",
+        "output Playing, no MUSIC_POS yet",
+    ] {
+        assert!(l.contains(part), "{part:?} not in {l:?}");
+    }
+    // once a play
+    for _ in 0..10 {
+        rig.advance(1_000_000);
+    }
+    assert_eq!(rig.h.logs.iter().filter(|l| l.contains("no sound")).count(), 1);
 }
 
 #[test]
@@ -1547,11 +1678,71 @@ fn a_next_stream_of_the_same_format_goes_on_in_the_open_output() {
     assert_eq!(rig.h.music_closes, 1);
 }
 
+/// The sender's pause goes on in the open output (silence) this long before PAUSED (receiver.rs
+/// `SENDER_PAUSE_GRACE_US`).
+const GRACE_US: u64 = 3_000_000;
+
+/// Everything written to the output so far, read off the host's end of the music socket.
+fn drain_music(rig: &mut Rig) -> usize {
+    let mut n = 0;
+    let mut got = vec![0u8; 1 << 16];
+    while let Some(m) = rig.h.music.as_mut() {
+        match m.read(&mut got) {
+            Ok(k) if k > 0 => n += k,
+            _ => break,
+        }
+    }
+    n
+}
+
 #[test]
-fn playing_again_after_a_pause_opens_the_output_anew() {
+fn a_seek_a_skip_or_a_quick_pause_goes_on_in_the_open_output() {
+    // Saying PAUSED made hassmic drop what was queued, so every play after it opened the output anew: one of
+    // hassmic's ten MUSIC_OPENs a minute for each seek, skip and pause. Now the output writes silence through the
+    // sender's pause, and says PAUSED only if play does not come back within the grace.
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rate(&mut c, &mut rig, 1);
+    let fd = rig.h.music_fd.unwrap();
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert!(drain_music(&mut rig) > 0);
+    // a quick pause and play
+    rate(&mut c, &mut rig, 0);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    rig.advance(1_000_000);
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert!(drain_music(&mut rig) > 0, "silence is written through the pause");
+    rate(&mut c, &mut rig, 1);
+    // a seek or a skip: an immediate flush, then play
+    let f = dict(vec![("flushUntilSeq", uint(100)), ("flushUntilTS", uint(50000))]);
+    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    rig.advance(400_000);
+    rate(&mut c, &mut rig, 1);
+    for _ in 0..10 {
+        rig.advance(1_000_000);
+    }
+    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (1, 0), "nothing reopened");
+    assert!(rig.h.music_states.iter().all(|s| s.0 == MusicState::Playing), "{:?}", rig.h.music_states);
+    // the grace starts at the pause: a flush that follows it does not lengthen it
+    rate(&mut c, &mut rig, 0);
+    rig.advance(2_000_000);
+    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
+    rig.advance(1_100_000);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    assert!(rig.rx.next_wakeup_us().is_some());
+}
+
+#[test]
+fn playing_again_after_a_long_pause_opens_the_output_anew() {
     // hassmic drops what it reads while the stream is not PLAYING, and MUSIC_POS does not count it: after a pause
     // the frames counted here and the frames it played differ by what was queued. A new output counts from 0 again.
     let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
     let mut c = rig.client();
     c.pair(&mut rig);
     c.setup_session(&mut rig, "g");
@@ -1561,32 +1752,144 @@ fn playing_again_after_a_pause_opens_the_output_anew() {
     rate(&mut c, &mut rig, 1);
     assert_eq!(rig.h.music_opens.len(), 1);
     rate(&mut c, &mut rig, 0);
+    // the grace ends at a wakeup of its own (not only at the next second's housekeeping)
+    let due = rig.rx.next_wakeup_us().unwrap();
+    let now = rig.h.now_us();
+    assert!(due <= now + GRACE_US, "wakes up when the grace ends: {} µs", due.saturating_sub(now));
+    rig.advance(GRACE_US);
     assert_eq!(state(&rig), Some(MusicState::Paused));
     assert_eq!(rig.h.music_closes, 0, "paused, not closed");
+    drain_music(&mut rig);
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert_eq!(drain_music(&mut rig), 0, "nothing written while PAUSED");
     rate(&mut c, &mut rig, 1);
     assert_eq!(state(&rig), Some(MusicState::Playing));
     assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (2, 1));
     // the new stream is written from its start
     let fd = rig.h.music_fd.unwrap();
     rig.rx.music_writable(&mut rig.h, fd);
-    let mut got = vec![0u8; 1 << 20];
-    assert!(rig.h.music.as_mut().unwrap().read(&mut got).unwrap() > 0);
-
-    // an immediate flush (a seek): PAUSED at once, so hassmic drops what is queued; the next play opens anew
-    let f = dict(vec![("flushUntilSeq", uint(100)), ("flushUntilTS", uint(50000))]);
-    assert_eq!(c.plist_request(&mut rig, "FLUSHBUFFERED", "rtsp://x/1", &f).status, 200);
-    assert_eq!(state(&rig), Some(MusicState::Paused));
-    rate(&mut c, &mut rig, 1);
-    assert_eq!(state(&rig), Some(MusicState::Playing));
-    assert_eq!((rig.h.music_opens.len(), rig.h.music_closes), (3, 2));
+    assert!(drain_music(&mut rig) > 0);
     // hassmic still busy with the stream before (it plays out what was written): opened a moment later
     rate(&mut c, &mut rig, 0);
+    rig.advance(GRACE_US);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
     rig.h.music_busy = 1;
     rate(&mut c, &mut rig, 1);
     assert!(rig.h.music.is_none());
     rig.advance(200_000);
     assert!(rig.h.music.is_some(), "opened again after BUSY");
     assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn the_last_opens_of_a_minute_are_kept_for_playing_again() {
+    // hassmic allows ten MUSIC_OPENs a minute; the eleventh is LIMIT, and the speaker stayed silent until the minute
+    // was over. With few left, a pause holds the output (silence, PLAYING) instead of saying PAUSED, so playing again
+    // needs no open; once one is free again it says PAUSED.
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rate(&mut c, &mut rig, 1);
+    // long pauses, each played again: one open each
+    for _ in 0..7 {
+        rate(&mut c, &mut rig, 0);
+        rig.advance(GRACE_US + 10_000);
+        assert_eq!(state(&rig), Some(MusicState::Paused));
+        rate(&mut c, &mut rig, 1);
+        assert_eq!(state(&rig), Some(MusicState::Playing));
+    }
+    assert_eq!(rig.h.music_opens.len(), 8);
+    // two left this minute: the next pause holds the output past the grace
+    rate(&mut c, &mut rig, 0);
+    rig.advance(GRACE_US + 10_000);
+    assert_eq!(state(&rig), Some(MusicState::Playing), "held: an open is not affordable");
+    assert!(rig.h.logs.iter().any(|l| l.contains("(2 more this minute)")), "{:?}", rig.h.logs);
+    // until the first open of the minute is a minute old (the wakeup is set for it)
+    let first_open_age = 7 * (GRACE_US + 10_000) + GRACE_US + 10_000;
+    let due = rig.rx.next_wakeup_us().unwrap();
+    assert!(due <= rig.h.now_us() + 60_000_000 - first_open_age + 1_000_000);
+    rig.advance(60_000_000 - first_open_age + 10_000);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    rate(&mut c, &mut rig, 1);
+    assert_eq!(rig.h.music_opens.len(), 9);
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn an_output_refused_for_the_minute_is_opened_when_hassmic_allows_it() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    // ten streams of two formats in turn, each opened anew (a change of format always is)
+    let other = || {
+        dict(vec![
+            ("type", uint(103)),
+            ("audioFormat", uint(0x80_0000)),
+            ("ct", uint(4)),
+            ("spf", uint(1024)),
+            ("sr", uint(48000)),
+            ("shk", Value::Data(vec![7; 32])),
+            ("controlPort", uint(6001)),
+        ])
+    };
+    for i in 0..10 {
+        c.setup_stream(&mut rig, if i % 2 == 0 { buffered_stream() } else { other() });
+        rig.advance(1_000_000);
+    }
+    assert_eq!(rig.h.music_opens.len(), 10);
+    // hassmic answers the eleventh LIMIT (the mock counts as plugin.c does)
+    rig.h.music_limit = true;
+    c.setup_stream(&mut rig, buffered_stream());
+    assert!(rig.h.music.is_none());
+    assert!(rig.h.logs.iter().any(|l| l.contains("hassmic allows ten a minute; again in 50.")), "{:?}", rig.h.logs);
+    // tried again when the first open is a minute old, not every few seconds before that
+    let tries = rig.h.music_open_tries;
+    for _ in 0..49 {
+        rig.advance(1_000_000);
+    }
+    assert!(rig.h.music.is_none());
+    assert_eq!(rig.h.music_open_tries, tries, "not asked again before the minute is over");
+    rig.h.music_limit = false;
+    rig.advance(1_100_000);
+    assert!(rig.h.music.is_some(), "opened once allowed");
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+}
+
+#[test]
+fn an_output_that_ends_before_it_plays_is_opened_again() {
+    // hassmic ends the stream at once when it cannot open the speaker (plugin.c: plug_open failed): no MUSIC_POS
+    // ever came. That is not another source taking the speaker: opened again, and the sender is not paused.
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rate(&mut c, &mut rig, 1);
+    let fd = rig.h.music_fd.unwrap();
+    rig.h.music = None;
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert_eq!(rig.h.music_closes, 1);
+    assert!(rig.h.logs.iter().any(|l| l.contains("ended before it played")), "{:?}", rig.h.logs);
+    assert!(!rig.h.music_states.iter().any(|s| s.0 == MusicState::Paused), "not paused");
+    rig.advance(3_100_000);
+    assert_eq!(rig.h.music_opens.len(), 2, "opened again");
+    // once it played (MUSIC_POS came), an end is another source's: paused, the speaker not taken back
+    let now = rig.h.now_us();
+    rig.rx.music_pos(&mut rig.h, 0, now, 0);
+    let fd = rig.h.music_fd.unwrap();
+    rig.h.music = None;
+    rig.rx.music_writable(&mut rig.h, fd);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    for _ in 0..10 {
+        rig.advance(1_000_000);
+    }
+    assert_eq!(rig.h.music_opens.len(), 2);
 }
 
 #[test]
@@ -1627,7 +1930,9 @@ fn when_another_source_takes_the_speaker_it_keeps_it() {
     c.setup_session(&mut rig, "g");
     c.setup_stream(&mut rig, buffered_stream());
     rate(&mut c, &mut rig, 1);
-    // another plugin opened a stream: ours ends, writes fail (EPIPE)
+    // it plays (hassmic reports where), then another plugin opens a stream: ours ends, writes fail (EPIPE)
+    let now = rig.h.now_us();
+    rig.rx.music_pos(&mut rig.h, 0, now, 0);
     let fd = rig.h.music_fd.unwrap();
     rig.h.music = None;
     rig.rx.music_writable(&mut rig.h, fd);

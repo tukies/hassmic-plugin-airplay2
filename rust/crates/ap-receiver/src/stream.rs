@@ -163,9 +163,20 @@ pub struct Stream {
     expect_ts: Option<u32>,
     /// the sender's rate (SETRATEANCHORTIME bit 0; a realtime stream plays from its SETUP)
     pub play_enabled: bool,
-    /// the sender said rate 0, or flushed at once (FLUSHBUFFERED without `flushFromSeq`): the output says PAUSED
-    /// until it says rate 1 again (hassmic then drops what was queued, as shairport-sync flushes its backend)
+    /// the sender said rate 0, or flushed at once (FLUSHBUFFERED without `flushFromSeq`): silence until it plays
+    /// again (rate 1; for a realtime stream also its audio going on, as shairport-sync never stops one on rate 0).
+    /// The output says PAUSED a moment later (the receiver's `SENDER_PAUSE_GRACE_US`), unless play came back first
     pub paused_by_sender: bool,
+    /// when the sender paused (`paused_by_sender` set), CLOCK_MONOTONIC µs
+    pub paused_at_us: Option<u64>,
+    /// when the sender last started to play (a realtime stream's SETUP, rate 0 to 1), for the no-sound line
+    pub play_since_us: Option<u64>,
+    /// the player's `played_frames` then: none more after a while is no sound
+    pub played_at_play: u64,
+    /// the no-sound line was written for this play
+    pub no_sound_logged: bool,
+    /// the realtime stream's first sync packet was logged
+    pub sync_logged: bool,
     pub anchor: Option<Anchor>,
     /// the player is not attached to the output yet: the stream is new, or its player was replaced at another rate
     /// or channel count (the receiver opens the output again, or goes on in the one open at that format)
@@ -264,6 +275,11 @@ impl Stream {
             expect_ts: None,
             play_enabled: kind == Kind::Realtime,
             paused_by_sender: false,
+            paused_at_us: None,
+            play_since_us: None,
+            played_at_play: 0,
+            no_sound_logged: false,
+            sync_logged: false,
             anchor: None,
             output_changed: true,
             sender_control: None,
@@ -328,6 +344,27 @@ impl Stream {
         self.anchor = anchor;
         self.play_enabled = playing;
         self.player.set_anchor(anchor, playing);
+    }
+
+    /// The sender paused (rate 0, an immediate flush): silence from now, keeping when it began.
+    pub fn sender_paused(&mut self, now_us: u64) {
+        self.paused_by_sender = true;
+        self.paused_at_us.get_or_insert(now_us);
+        self.set_anchor(None, false);
+    }
+
+    /// The sender plays (again) from now: the pause is over, and the no-sound line watches this play.
+    pub fn sender_plays(&mut self, now_us: u64) {
+        self.paused_by_sender = false;
+        self.paused_at_us = None;
+        self.play_since_us = Some(now_us);
+        self.played_at_play = self.player.stats().played_frames;
+        self.no_sound_logged = false;
+    }
+
+    /// The format being decoded, if a decoder was made.
+    pub fn decoder_format(&self) -> Option<AudioFormat> {
+        self.decoder_format
     }
 
     /// WHAT changed how packets are taken (for the failure lines).

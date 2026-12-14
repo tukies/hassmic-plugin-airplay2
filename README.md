@@ -173,8 +173,15 @@ The design and the reasoning behind it are in [docs/DESIGN.md](docs/DESIGN.md).
   pairing do not need that.
 - **Now playing**: title and artist only. hassmic's MUSIC_STATE has no field for the album, and cover art is not
   shown. A request body over 1 MiB is skipped, along with that update's track information.
-- **Pause**: hassmic drops what a stream writes while it is not playing, so playing again after a pause closes and
-  reopens the music stream.
+- **Pause**: after the sender pauses, seeks or skips, the Echo's music stream stays open for 3 s, playing silence,
+  so play within that goes on in it. After a longer pause the Echo shows paused, and playing again opens the stream
+  anew (hassmic drops what a stream writes while it is not playing). hassmic allows ten opens a minute: while fewer
+  than three are left, a pause keeps the stream open (silent) until one is free again, so playing again never waits
+  for the minute to end.
+- **No sound?** When the sender plays and nothing is heard for 8 s, the receiver writes one line to the Echo's log
+  (settings page, System, **Log › Show log...**) starting `airplay: no sound`. It names the stream type (realtime or
+  buffered), the packets that came and were decoded, the timing anchor, the PTP clock and the music stream's state.
+  Put that line, and the `airplay:` lines before it, in a bug report.
 - The receiver writes at most 30 log lines a minute (it logs a count of the rest).
 
 ## For maintainers

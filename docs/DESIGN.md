@@ -222,14 +222,29 @@ Revisions after review (2026-12):
   still waiting on that port (3 s); one session has one, and the principal's is never the one evicted.
 - **The output (hassmic's music stream).** Opened at the stream SETUP, PLAYING, silence until the anchor. A next
   stream of the same rate and channels goes on in the open output (MUSIC_POS frames offset by what was written
-  before); after a TEARDOWN of the streams while it plays the output stays open 5 s writing silence for that. Rate 0,
-  an immediate FLUSHBUFFERED (a seek: hassmic then drops what is queued, as shairport-sync flushes its backend) and
-  hassmic's PAUSE say PAUSED. hassmic drops what it reads while the stream is not PLAYING and MUSIC_POS does not
-  count it, so playing again opens the output anew (MUSIC_CLOSE, MUSIC_OPEN: both sides count from 0; BUSY while
-  hassmic ends the stream before is retried in 150 ms). The sender's play (rate 0 to 1, a new stream) lifts
-  hassmic's pause. When another source takes the speaker (EPIPE) the receiver says PAUSED, asks the sender to pause
-  and does not take it back until the sender or hassmic plays again. The standalone host now drops what is written
-  while not PLAYING, as hassmic does.
+  before); after a TEARDOWN of the streams while it plays the output stays open 5 s writing silence for that.
+  hassmic's PAUSE says PAUSED at once. The sender's rate 0 and an immediate FLUSHBUFFERED (a pause, a seek, a skip)
+  silence the player at once, but the output goes on PLAYING, writing silence, for 3 s (`SENDER_PAUSE_GRACE_US`)
+  before it says PAUSED: play back within it goes on in the same output. hassmic drops what it reads while the stream
+  is not PLAYING and MUSIC_POS does not count it, so playing again after PAUSED opens the output anew (MUSIC_CLOSE,
+  MUSIC_OPEN: both sides count from 0; BUSY while hassmic ends the stream before is retried in 150 ms), and hassmic
+  allows ten opens a minute (plugin.c `MOPEN_MINUTE`, successful opens only). Saying PAUSED at once made every seek,
+  skip and pause cost an open, and the eleventh in a minute left the speaker silent until the minute was over. The
+  receiver counts its own opens: past the grace the output still goes on (silence) while fewer than three are left,
+  and says PAUSED once one is free again; LIMIT is retried when the oldest open is a minute old. An output that ends
+  before its first MUSIC_POS (hassmic could not open the speaker) is opened again, twice at most in a row. The
+  sender's play (rate 0 to 1, a new stream) lifts hassmic's pause. When another source takes the speaker (EPIPE
+  after the output played) the receiver says PAUSED, asks the sender to pause and does not take it back until the
+  sender or hassmic plays again. The standalone host now drops what is written while not PLAYING, as hassmic does.
+- **Realtime streams after rate 0.** shairport-sync never stops a realtime stream on rate 0 (it only resets the
+  anchor until the next sync packet). Here rate 0 pauses one as it pauses a buffered stream, but the stream plays
+  again on rate 1, on a sync packet marked as the first after a (re)start, or when packets sealed with its key still
+  come more than 2.5 s (more than the realtime latency) after the pause: a sender that pauses a realtime stream and
+  never says rate 1 again does not leave the speaker silent.
+- **No sound.** When the sender plays (a realtime stream's SETUP, rate 0 to 1) and no decoded frame reaches the
+  output for 8 s, one line says why: the stream type and format, packets, decoded, late and undecodable, the frames
+  buffered, the anchor's clock and whether it maps to ours, the PTP master, and the output's state and last
+  MUSIC_POS. The receiver also logs each stream SETUP's type and a realtime stream's first anchor (issue #2).
 - **Timing.** MUSIC_POS is a noisy observation (hassmic's Android boards: +-8 ms): the player fits a least-squares
   line over the last 60 s of positions and takes a step only when two positions 25 ms off agree, or, once the noise
   is known, three in a row past 4 sigma (at least 3 ms); the stream's log line gives the positions' jitter.

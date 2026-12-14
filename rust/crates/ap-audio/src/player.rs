@@ -188,6 +188,8 @@ pub struct PlayerStats {
     pub overflow_frames: u64,
     /// frames refused by `push` because their time had passed
     pub late_frames: u64,
+    /// decoded frames written to the output (audio, not the silence of alignment, a pause or an underrun)
+    pub played_frames: u64,
 }
 
 pub struct Player {
@@ -640,6 +642,7 @@ impl Player {
         }
         let have = self.buf_frames().min(n);
         out.extend(self.buf.drain(..have * self.ch));
+        self.stats.played_frames = self.stats.played_frames.saturating_add(have as u64);
         let missing = n - have;
         if missing > 0 {
             out.extend(std::iter::repeat_n(0i16, missing * self.ch));

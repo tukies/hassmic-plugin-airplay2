@@ -536,12 +536,24 @@ fn realtime_alac_plays_at_the_sync_anchor() {
     assert!((audible_s - f64::from(packets * 352) / RATE).abs() < 0.05, "{audible_s:.3} s audible");
 }
 
-/// hassmic drops what is queued in the music socket when the stream says PAUSED (and MUSIC_POS does not count it),
-/// as the standalone host now does too. After the sender pauses and plays again, the audio after the new anchor must
-/// still be heard at its time: the output is opened anew, so the frames counted on both sides match again.
+/// A pause shorter than the receiver's grace (3 s) goes on in the open output, writing silence: nothing is dropped,
+/// nothing reopened, and the audio after the new anchor is heard at its time.
 #[test]
 fn realtime_pause_and_resume_plays_at_the_new_anchor() {
-    let hs = Harness::start("pause", VolumeMode::Ignore);
+    pause_and_resume("pause", 600, false);
+}
+
+/// hassmic drops what is queued in the music socket when the stream says PAUSED (and MUSIC_POS does not count it),
+/// as the standalone host now does too. After a pause longer than the grace (PAUSED said) the sender plays again:
+/// the audio after the new anchor must still be heard at its time, the output opened anew so that the frames
+/// counted on both sides match again.
+#[test]
+fn realtime_long_pause_and_resume_plays_at_the_new_anchor() {
+    pause_and_resume("longpause", 3_600, true);
+}
+
+fn pause_and_resume(tag: &str, pause_ms: u64, reopened: bool) {
+    let hs = Harness::start(tag, VolumeMode::Ignore);
     let localhost = Ipv4Addr::LOCALHOST;
     let offset: i64 = 1_000_000_000_000_000;
     let clock_id: u64 = 0x5EED_0000_8765_4321;
@@ -625,7 +637,7 @@ fn realtime_pause_and_resume_plays_at_the_new_anchor() {
     let mut d = Dictionary::new();
     d.insert("rate".into(), Value::from(0u64));
     rtsp.request_ok("SETRATEANCHORTIME", uri, &[], BPLIST, &to_bplist(&Value::Dictionary(d)).unwrap()).expect("pause");
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(pause_ms));
 
     // play again: 750 Hz from a new position, anchored 0.8 s from now
     let mut d = Dictionary::new();
@@ -643,10 +655,16 @@ fn realtime_pause_and_resume_plays_at_the_new_anchor() {
     master.stop();
     let (pos, out) = hs.finish_with_streams();
 
-    // the stream after the pause: the output was opened anew to play again (its MUSIC_POS frames start again from
-    // 0), and the file, emptied at that MUSIC_OPEN, holds that stream (where it begins in the file: `base`, 0)
+    // after a long pause the output was opened anew to play again (its MUSIC_POS frames start again from 0), and the
+    // file, emptied at that MUSIC_OPEN, holds that stream (where it begins in the file: `base`, 0); after a short
+    // one it is the same output throughout
     let restart = pos.windows(2).rposition(|w| w[1].0 < w[0].0).map(|i| i + 1);
-    let Some(restart) = restart else { panic!("the output was opened anew to play again: MUSIC_POS frames never went back") };
+    if reopened {
+        assert!(restart.is_some(), "the output was opened anew to play again: MUSIC_POS frames never went back");
+    } else {
+        assert!(restart.is_none(), "the output went on through the pause: MUSIC_POS frames went back");
+    }
+    let restart = restart.unwrap_or(0);
     let base = pos.last().expect("MUSIC_POS").2;
     assert_eq!(base, 0, "the file holds the stream opened last");
     let p2: Vec<(u64, u64)> = pos[restart..].iter().filter(|p| p.0 > 0).map(|p| (p.0, p.1)).collect();
@@ -660,6 +678,6 @@ fn realtime_pause_and_resume_plays_at_the_new_anchor() {
     let (f, at) = *p2.iter().min_by_key(|(f, _)| (base + f).abs_diff(k as u64)).unwrap();
     let heard_us = at as f64 + (k as f64 - (base + f) as f64) * 1e6 / RATE;
     let err_us = heard_us - expected_us;
-    eprintln!("e2e (pause, resume): heard {err_us:+.0} µs from the new anchor's time");
+    eprintln!("e2e (pause of {pause_ms} ms, resume): heard {err_us:+.0} µs from the new anchor's time");
     assert!(err_us.abs() < 5_000.0, "heard {err_us:.0} µs from the anchor's time");
 }

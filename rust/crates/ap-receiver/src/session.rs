@@ -775,7 +775,11 @@ impl Receiver {
                 if st.shk.is_none() {
                     h.log("airplay: SETUP without a 32-byte shk: the stream cannot be deciphered");
                 }
-                self.start_stream(h, Stream::realtime(f, st.shk, sender_control, latency, gain));
+                h.log(&format!("airplay: a realtime stream (type 96) from {client}"));
+                let mut s = Stream::realtime(f, st.shk, sender_control, latency, gain);
+                // it plays from its SETUP (sync packets on the control port anchor it)
+                s.sender_plays(h.now_us());
+                self.start_stream(h, s);
                 SetupStreamResponse::realtime(data, control)
             }
             (Some(103), Some(st)) => {
@@ -784,6 +788,7 @@ impl Receiver {
                 if st.shk.is_none() {
                     h.log("airplay: SETUP without a 32-byte shk: the stream cannot be deciphered");
                 }
+                h.log(&format!("airplay: a buffered stream (type 103) from {client}"));
                 self.start_stream(h, Stream::buffered(f, st.shk, latency, gain));
                 SetupStreamResponse::buffered(data, control_port.unwrap_or(0), DEFAULT_AUDIO_BUFFER_SIZE)
             }
@@ -837,6 +842,7 @@ impl Receiver {
             return Reply::ok();
         }
         let ptp_master = self.ptp.as_ref().and_then(|p| p.master());
+        let now = h.now_us();
         let Some(s) = self.stream.as_mut() else { return Reply::ok() };
         let mut anchor = s.anchor;
         // 64-bit fields read bit for bit (rtsp.c:1507-1520 plist_get_uint_val): Apple's senders write the fraction
@@ -855,7 +861,9 @@ impl Receiver {
         match rate {
             Some(r) if r & 1 == 1 => {
                 let was = s.play_enabled;
-                s.paused_by_sender = false;
+                if s.paused_by_sender || !was {
+                    s.sender_plays(now);
+                }
                 s.set_anchor(anchor, true);
                 if !was {
                     started = true;
@@ -872,8 +880,7 @@ impl Receiver {
                 if s.play_enabled || !s.paused_by_sender {
                     h.log("airplay: paused by the sender");
                 }
-                s.paused_by_sender = true;
-                s.set_anchor(None, false);
+                s.sender_paused(now);
             }
             None => {
                 let playing = s.play_enabled;
@@ -906,6 +913,9 @@ impl Receiver {
             _ => None,
         };
         s.flush_buffered(from, until_seq, until_ts);
+        if s.paused_by_sender {
+            s.sender_paused(h.now_us());
+        }
         self.update_output(h);
         Reply::ok()
     }
