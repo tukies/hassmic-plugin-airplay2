@@ -73,6 +73,7 @@ impl Line {
 struct Open {
     start: u64,
     best: Point,
+    provisional: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +134,14 @@ impl Estimator {
         self.line
     }
 
+    pub(crate) fn startup_offset(&self, now: u64) -> Option<i64> {
+        let first = self.open.as_ref()?;
+        if self.line.is_some() || now.saturating_sub(first.start) >= BUCKET_NS {
+            return None;
+        }
+        first.provisional
+    }
+
     pub fn ready(&self) -> bool {
         self.line.is_some()
     }
@@ -188,15 +197,23 @@ impl Estimator {
         let p = Point { x, y };
         match &mut self.open {
             Some(o) if x < o.start.saturating_add(BUCKET_NS) => {
+                // The first second only. Two independent Syncs must agree within
+                // 1 ms and be at least 100 ms apart. Freeze this initial phase
+                // until the regular estimator takes over, even through outliers.
+                if self.line.is_none() && o.provisional.is_none()
+                    && x.saturating_sub(o.best.x) >= 100_000_000 && y.abs_diff(o.best.y) <= 1_000_000
+                {
+                    o.provisional = Some(y.max(o.best.y));
+                }
                 if y > o.best.y {
                     o.best = p;
                 }
             }
             Some(_) => {
                 self.close();
-                self.open = Some(Open { start: x, best: p });
+                self.open = Some(Open { start: x, best: p, provisional: None });
             }
-            None => self.open = Some(Open { start: x, best: p }),
+            None => self.open = Some(Open { start: x, best: p, provisional: None }),
         }
     }
 
@@ -400,6 +417,24 @@ mod tests {
             }
         }
         (e, worst_late)
+    }
+
+    #[test]
+    fn provisional_offset_needs_separated_samples_and_expires_before_flush() {
+        let mut e = Estimator::new(0.0, PRIOR_SIGMA_PPB);
+        let start = 10 * NS_PER_S;
+        e.add(start, 4_000_000);
+        e.add(start + 99_999_999, 4_000_000);
+        assert_eq!(e.startup_offset(start + 99_999_999), None);
+        e.add(start + 100_000_000, 3_000_000);
+        assert_eq!(e.startup_offset(start + 100_000_000), Some(4_000_000));
+        e.add(start + 250_000_000, 4_500_000);
+        assert_eq!(e.startup_offset(start + 250_000_000), Some(4_000_000));
+        assert!(!e.ready());
+        assert_eq!(e.startup_offset(start + NS_PER_S), None);
+        e.flush(start + NS_PER_S);
+        assert!(e.ready());
+        assert_eq!(e.startup_offset(start + NS_PER_S), None);
     }
 
     #[test]

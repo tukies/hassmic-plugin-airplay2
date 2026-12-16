@@ -254,6 +254,11 @@ Revisions after review (2026-12):
   output for 8 s, one line says why: the stream type and format, packets, decoded, late and undecodable, the frames
   buffered, the anchor's clock and whether it maps to ours, the PTP master, and the output's state and last
   MUSIC_POS. The receiver also logs each stream SETUP's type and a realtime stream's first anchor (issue #2).
+- **Experimental cold start.** Before the first PTP master is selected, a single, direct sender can supply a
+  provisional offset for audio output. Two observations at least 100 ms apart must agree within 1 ms. The
+  estimate lasts only for the first sample window and only for the sender's own timeline. Master selection,
+  anchor changes and late-packet decisions still use the normal estimator. Two similarly delayed packets
+  can agree even when both arrived late. Check the opening notes and group transitions on real speakers.
 - **Timing.** MUSIC_POS is a noisy observation (hassmic's Android boards: +-8 ms): the player fits a least-squares
   line over the last 60 s of positions and takes a step only when two positions 25 ms off agree, or, once the noise
   is known, three in a row past 4 sigma (at least 3 ms); the stream's log line gives the positions' jitter.

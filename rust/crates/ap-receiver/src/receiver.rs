@@ -1966,7 +1966,10 @@ impl Receiver {
             let n = match self.stream.as_mut() {
                 Some(s) if s.output_format() == (m.rate, m.channels) => {
                     let clock = s.player.anchor().map(|a| a.clock_id);
-                    let m2l = |x: u64| clock.and_then(|c| master_to_local(ptp, followed, c, x));
+                    let m2l = |x: u64| {
+                        let c = clock?;
+                        master_to_local(ptp, followed, c, x).or_else(|| ptp?.startup_local_for(c, x))
+                    };
                     s.player.fill(now_us, &m2l, &mut m.scratch, piece)
                 }
                 _ => {

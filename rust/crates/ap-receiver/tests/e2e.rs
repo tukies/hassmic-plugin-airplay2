@@ -328,6 +328,32 @@ fn check_timing(r: &Run, gain: f64) -> f64 {
 }
 
 #[test]
+fn cold_buffered_clip_keeps_its_opening() {
+    // The first complete PTP window takes a second. At a cold start a short clip
+    // can have been replaced by queued silence by then, despite a successful SETUP.
+    let r = run("cold-short-aac", VolumeMode::Ignore, |o| {
+        o.ptp_warmup_ms = 0;
+        o.anchor_delay_ms = 900;
+        o.audio_secs = 0.250;
+        o.tail_ms = 200;
+        o.volume_db = None;
+    });
+    check_session(&r);
+    let pcm = reference(r.report.packets_sent);
+    let onset = |s: &[i16]| s.as_chunks::<2>().0.iter().position(|p| p[0].unsigned_abs() > 500);
+    let first = onset(&pcm).expect("reference tone");
+    let k = onset(&r.out).expect("the short clip was silent");
+    // Match the opening 100 ms at the first audible frame, not a later repetition of the tone.
+    let want = &pcm[2 * first..2 * (first + 4410)];
+    assert!(r.out.len() >= 2 * k + want.len(), "the opening was cut short");
+    let (_, score) = find(&r.out, want, k, 0, 2).expect("missing opening samples");
+    assert!(score > 0.95, "only {:.1}% of the opening matched", score * 100.0);
+    let due = r.report.anchor_local_ns as f64 / 1000.0 + first as f64 * 1e6 / RATE;
+    let error_us = heard_at(&r.pos, k as u64) - due;
+    assert!(error_us.abs() < 5_000.0, "opening was {error_us:.0} µs from its anchor");
+}
+
+#[test]
 fn buffered_aac_session_plays_at_the_anchor_time() {
     let r = run("buffered", VolumeMode::Ignore, |o| {
         o.audio_secs = 3.0;

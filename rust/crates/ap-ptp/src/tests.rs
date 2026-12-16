@@ -532,3 +532,41 @@ fn a_named_peer_cannot_supply_an_expired_clock_forever() {
     drive(&mut c, &mut dev, instant + 1201 * S, 5, 99, &mut Rng(2), &|_| 100_000);
     assert!(c.master().is_some());
 }
+
+#[test]
+fn provisional_playout_is_only_for_a_cold_stable_direct_sender() {
+    let start = 100 * S;
+    for (gm, delay, extra, expected) in [
+        (0xBB, 220_000, false, true),
+        (0xBB, 25_000_000, false, false),
+        (0xCC, 220_000, false, false),
+        (0xBB, 220_000, true, false),
+    ] {
+        let mut c = PtpClock::new(OWN);
+        let mut d = Dev::new([10, 0, 0, 2], 0xBB, gm, start, 10 * S, 20_000.0);
+        let mut peers = vec![d.ip];
+        if extra {
+            peers.push(Ipv4Addr::new(10, 0, 0, 3));
+        }
+        c.set_peers(&peers);
+        c.on_packet(320, d.ip, &d.announce(), start);
+        let due = d.master_at(start + S / 2);
+        for (t, jitter) in [(start, 200_000), (start + S / 8, delay)] {
+            assert_eq!(c.startup_local_for(gm, due), None);
+            let (sy, fu) = d.sync_pair(t);
+            c.on_packet(319, d.ip, &sy, t + jitter);
+            c.on_packet(320, d.ip, &fu, t + jitter + 100_000);
+        }
+        assert_eq!(c.startup_local_for(0xDD, due), None);
+        let local = c.startup_local_for(gm, due);
+        assert_eq!(local.is_some(), expected);
+        if let Some(t) = local {
+            assert!(t.abs_diff(start + S / 2) < 500_000);
+        }
+        assert!(c.master().is_none());
+        assert!(c.master_to_local_for(gm, due).is_none());
+        c.on_tick(start + 2 * S);
+        assert!(c.startup_local_for(gm, due).is_none());
+        assert!(c.master_to_local_for(gm, due).is_some());
+    }
+}

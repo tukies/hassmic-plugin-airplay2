@@ -508,6 +508,23 @@ impl PtpClock {
         m2l(est, path, master_ns)
     }
 
+    /// Experimental playout-only shortcut for a cold, direct sender. Never select
+    /// a master, move an anchor or discard incoming packets using this estimate.
+    pub fn startup_local_for(&self, clock_id: u64, master_ns: u64) -> Option<u64> {
+        let [sender] = self.peer_list.as_slice() else { return None };
+        if self.followed.is_some() || self.master_since.is_some() {
+            return None;
+        }
+        let peer = self.peers.iter().find(|p| p.ip == *sender)?;
+        if peer.clock_id != clock_id || peer.gm()? != clock_id || peer.est_gm != clock_id
+            || peer.announce.as_ref()?.a.steps_removed != 0 || peer.stopped_since.is_some()
+        {
+            return None;
+        }
+        let offset = peer.est.startup_offset(self.now)?;
+        u64::try_from(i128::from(master_ns) - i128::from(offset)).ok()
+    }
+
     /// Every device heard, for logging.
     pub fn clocks(&self) -> Vec<ClockInfo> {
         let now = self.now;
