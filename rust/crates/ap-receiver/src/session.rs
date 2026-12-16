@@ -7,7 +7,7 @@
 //! framed with the HAP channel keys (rtsp.c:1862-1885 prepares the cipher, :559-592 switches reading to it).
 //!
 //! The first SETUP (no `streams`) sets the session up: PTP timing, the event port, and `timingPeerInfo` with our
-//! address. The second (with `streams`) takes the play lock (the session playing before ends), points PTP at the
+//! address. A valid audio SETUP (with `streams`) takes the play lock (the session playing before ends), points PTP at the
 //! sender and opens the stream: type 103 (buffered, our data port) or 96 (realtime, our UDP ports).
 //!
 //! What plays comes as `POST /command` now-playing plists (feature bit 50; `crate::nowplaying`), kept for each
@@ -403,6 +403,9 @@ impl Receiver {
                 }
             }
         }
+        // The loop may have stopped with complete requests still in plain. Remember
+        // that before flush_out empties the queue. There may never be another POLLIN.
+        let paused = c.out.len() > OUT_PAUSE;
         if !c.flush_out() {
             return false;
         }
@@ -413,8 +416,8 @@ impl Receiver {
             // the sender closed (what could be answered was): the replies still waiting are lost with it
             return false;
         }
-        // replies wait: not read until they went (receiver.rs tick: `may_resume`)
-        if c.out.len() > OUT_PAUSE && c.watched {
+        // Resume from the timer once writes have drained (receiver.rs, may_resume).
+        if paused && c.watched {
             c.watched = false;
             h.unwatch(c.fd);
         }
@@ -426,6 +429,9 @@ impl Receiver {
     }
 
     fn handle(&mut self, h: &mut dyn Host, c: &mut Conn, req: &Request) -> Reply {
+        if self.principal == Some(c.id) {
+            self.inactive_stream = None;
+        }
         match req.method.as_str() {
             "OPTIONS" => Reply::resp(Response::new(200).header("Public", PUBLIC)),
             "GET" => self.handle_get(c, req),
@@ -477,7 +483,7 @@ impl Receiver {
                 Reply::resp(Response::new(200).body(CT_OCTET, body))
             }
             "/fp-setup" => Reply::resp(Response::new(200).body(CT_OCTET, fairplay::reply(&req.body))),
-            "/configure" => self.configure(h, req),
+            "/configure" => Self::configure(req),
             "/feedback" => self.feedback(c),
             "/command" => self.command(h, c, req),
             // rtsp.c:2163-2169 handle_audio_mode: only logged; rtsp.c:2228-2231: any other path is 200
@@ -625,29 +631,15 @@ impl Receiver {
         }
     }
 
-    /// rtsp.c:2014-2076 handle_configure: HomeKit access control on or off (status flag bit 10).
-    fn configure(&mut self, h: &mut dyn Host, req: &Request) -> Reply {
-        let mut resp = Dictionary::new();
+    /// The receiver has no persistent Home membership policy. Never tell a sender
+    /// or advertise via Bonjour that Home access control has been enabled.
+    fn configure(req: &Request) -> Reply {
         let enable = bplist_body(req)
             .and_then(|v| dict_get(&v, "ConfigurationDictionary").and_then(|d| dict_get_bool(d, "Enable_HK_Access_Control")));
-        let before = self.hk_access;
-        if let Some(on) = enable {
-            self.hk_access = on;
-            if on {
-                if let Some(id) = self.identity.as_ref() {
-                    resp.insert("Identifier".into(), Value::String(id.pi.clone()));
-                    resp.insert("Enable_HK_Access_Control".into(), Value::Boolean(true));
-                    resp.insert("PublicKey".into(), Value::Data(id.public_key().to_vec()));
-                    resp.insert("Device_Name".into(), Value::String(self.cfg.name.clone()));
-                    resp.insert("Access_Control_Level".into(), Value::from(0u64));
-                }
-            }
+        if enable == Some(true) {
+            return Reply::status(501);
         }
-        if before != self.hk_access {
-            self.update_announcements();
-        }
-        let _ = h;
-        Reply::bplist(&Value::Dictionary(resp))
+        Reply::bplist(&Value::Dictionary(Dictionary::new()))
     }
 
     /// rtsp.c:2078-2126 handle_feedback: while the principal plays (whichever connection asks),
@@ -703,6 +695,10 @@ impl Receiver {
     fn setup_session(&mut self, c: &mut Conn, s: &SetupRequest, now_us: u64) -> Reply {
         match &s.timing_protocol {
             Some(TimingProtocol::Ptp) => {
+                // A cached route can reach us while a previous process still owns a port.
+                if !self.ports_ready() {
+                    return Reply::status(503);
+                }
                 c.category = Category::Ptp;
                 if let Some(g) = s.group_uuid.as_deref() {
                     c.gid = Some(clip(g, 64));
@@ -754,67 +750,67 @@ impl Receiver {
             // "Stream received but no airplay category set. Nothing done." (rtsp.c:3070)
             Category::Unspecified => return Reply::status(501),
         }
-        self.acquire_principal(h, c);
-        // a volume it set before it played applies now (player.c:3823-3830)
-        let own_volume = c.volume;
-        let client = *c.peer.ip();
-        let peers = c.peers.clone();
-        self.set_timing_peers(h, client, &peers);
+        // Prepare a replacement without disturbing the current sender, clock or volume.
+        // Keep v4's first-entry convention for senders including auxiliary entries.
+        let Some(st) = streams.first() else { return Reply::status(400) };
         let control_port = self.rt_control.as_ref().map(|u| u.port);
-        let st0 = streams.first();
-        let ty = st0.and_then(|s| s.stream_type);
+        let (ty, default_ct) = match st.stream_type {
+            Some(96) => (96, ap_audio::decoder::CT_ALAC),
+            Some(103) => (103, ap_audio::decoder::CT_AAC_LC),
+            Some(130) => {
+                // The auxiliary stream on a PTP connection gets only the control port.
+                let Some(port) = control_port else { return Reply::status(503) };
+                let mut entry = Dictionary::new();
+                entry.insert("controlPort".into(), Value::from(u64::from(port)));
+                let mut reply = Dictionary::new();
+                reply.insert("streams".into(), Value::Array(vec![Value::Dictionary(entry)]));
+                return Reply::bplist(&Value::Dictionary(reply));
+            }
+            Some(_) => return Reply::status(461),
+            None => return Reply::status(400),
+        };
+        let Some(key) = st.shk else {
+            h.log("airplay: audio SETUP refused without a 32-byte stream key");
+            return Reply::status(400);
+        };
+        let Some(f) = format_from_setup(st.ct.unwrap_or(default_ct), st.audio_format, st.spf, st.sr) else {
+            return Reply::status(461);
+        };
+        if f.sample_rate > 48000 || f.channels > 2 || f.codec == ap_audio::decoder::CodecKind::AacEld {
+            return Reply::status(461);
+        }
+        let client = *c.peer.ip();
         let latency = self.latency_us();
         let gain = self.gain();
-        let entry = match (ty, st0) {
-            (Some(96), Some(st)) => {
-                let (Some(data), Some(control)) = (self.rt_data.as_ref().map(|u| u.port), control_port) else {
-                    return Reply::status(500);
-                };
-                let f = format_from_setup(st.ct.unwrap_or(ap_audio::decoder::CT_ALAC), st.audio_format, st.spf, st.sr);
-                let sender_control = st.control_port.map(|p| SocketAddrV4::new(client, p));
-                if st.shk.is_none() {
-                    h.log("airplay: SETUP without a 32-byte shk: the stream cannot be deciphered");
-                }
-                h.log(&format!("airplay: a realtime stream (type 96) from {client}"));
-                let mut s = Stream::realtime(f, st.shk, sender_control, latency, gain);
-                // it plays from its SETUP (sync packets on the control port anchor it)
-                s.sender_plays(h.now_us());
-                self.start_stream(h, s);
-                SetupStreamResponse::realtime(data, control)
+        let (stream, entry) = if ty == 96 {
+            let (Some(data), Some(control)) = (self.rt_data.as_ref().map(|u| u.port), control_port) else {
+                return Reply::status(503);
+            };
+            let sender_control = st.control_port.map(|p| SocketAddrV4::new(client, p));
+            let mut s = Stream::realtime(Some(f), Some(key), sender_control, latency, gain);
+            if s.decoder_format().is_none() {
+                return Reply::status(461);
             }
-            (Some(103), Some(st)) => {
-                let Some(data) = self.data_port else { return Reply::status(500) };
-                let f = format_from_setup(st.ct.unwrap_or(ap_audio::decoder::CT_AAC_LC), st.audio_format, st.spf, st.sr);
-                if st.shk.is_none() {
-                    h.log("airplay: SETUP without a 32-byte shk: the stream cannot be deciphered");
-                }
-                h.log(&format!("airplay: a buffered stream (type 103) from {client}"));
-                self.start_stream(h, Stream::buffered(f, st.shk, latency, gain));
-                SetupStreamResponse::buffered(data, control_port.unwrap_or(0), DEFAULT_AUDIO_BUFFER_SIZE)
-            }
-            // 130 on a PTP connection, or an unknown type: only the control port (rtsp.c:2965-2981)
-            _ => SetupStreamResponse {
-                stream_type: ty.unwrap_or(0),
-                data_port: None,
-                control_port,
-                audio_buffer_size: None,
-                stream_id: None,
-            },
+            s.sender_plays(h.now_us());
+            (s, SetupStreamResponse::realtime(data, control))
+        } else {
+            let (Some(data), Some(control)) = (self.data_port, control_port) else { return Reply::status(503) };
+            let s = Stream::buffered(Some(f), Some(key), latency, gain);
+            (s, SetupStreamResponse::buffered(data, control, DEFAULT_AUDIO_BUFFER_SIZE))
         };
-        let mut v = SetupResponse::new().stream(entry).to_value();
-        if !matches!(ty, Some(96) | Some(103)) {
-            // shairport-sync's reply then holds only {controlPort}
-            if let Some(arr) = v.as_dictionary_mut().and_then(|d| d.get_mut("streams")).and_then(Value::as_array_mut) {
-                for s in arr.iter_mut() {
-                    if let Some(d) = s.as_dictionary_mut() {
-                        d.remove("type");
-                    }
-                }
-            }
-        }
-        if let Some(db) = own_volume {
+
+        let new_owner = self.principal != Some(c.id);
+        self.acquire_principal(h, c);
+        self.set_timing_peers(h, client, &c.peers);
+        let kind = if ty == 96 { "realtime" } else { "buffered" };
+        h.log(&format!("airplay: a {kind} stream (type {ty}) from {client}"));
+        self.start_stream(h, stream);
+        // A volume sent before the first stream applies once. A subsequent SETUP in
+        // the same session may follow a newer change on the speaker.
+        if let Some(db) = c.volume.filter(|_| new_owner) {
             self.apply_volume(h, db);
         }
+        let v = SetupResponse::new().stream(entry).to_value();
         // the group the sender named is ours now (build_bonjour_strings + mdns_update, rtsp.c:2985-2989)
         self.gid = c.gid.clone();
         self.gcgl = c.gcgl;

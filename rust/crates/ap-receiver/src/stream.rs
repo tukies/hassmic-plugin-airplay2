@@ -414,6 +414,7 @@ impl Stream {
                     p.set_gain(self.gain);
                     p.set_anchor(self.anchor, self.play_enabled);
                     self.player = p;
+                    self.played_at_play = 0;
                     self.output_changed = true;
                 }
                 self.log.push(format!(
@@ -508,6 +509,14 @@ impl Stream {
                 return;
             }
         }
+        let Some(key) = self.key else { return };
+        let Some((hdr, au)) = decrypt_buffered(&key, packet) else {
+            self.stats.decrypt_errors = self.stats.decrypt_errors.saturating_add(1);
+            let why = decrypt_failure(packet.len(), ap_audio::rtp::MAX_BUFFERED_PACKET);
+            self.report_first(REPORT_DECRYPT, || format!("stream: {} not deciphered: {why}", what()));
+            return;
+        };
+        // A damaged packet must not change the output rate and discard the audio already queued.
         if self.decoder_ssrc != Some(ssrc) {
             if self.bad_ssrc == Some(ssrc) {
                 return;
@@ -517,13 +526,6 @@ impl Stream {
                 return;
             }
         }
-        let Some(key) = self.key else { return };
-        let Some((hdr, au)) = decrypt_buffered(&key, packet) else {
-            self.stats.decrypt_errors = self.stats.decrypt_errors.saturating_add(1);
-            let why = decrypt_failure(packet.len(), ap_audio::rtp::MAX_BUFFERED_PACKET);
-            self.report_first(REPORT_DECRYPT, || format!("stream: {} not deciphered: {why}", what()));
-            return;
-        };
         self.decode_push(hdr.timestamp, &au, true, what);
     }
 
@@ -574,17 +576,18 @@ impl Stream {
             }
             let Some(data) = self.data.as_mut() else { return Pump::Closed };
             let (n, closed) = read_available(&mut data.sock, &mut data.inbuf, DATA_READ_CHUNK);
-            if n == 0 {
-                if closed {
-                    // what was read before the end still plays
-                    let _ = self.drain_inbuf(now_ns, m2l);
-                    return Pump::Closed;
-                }
-                return Pump::Idle;
-            }
             if closed {
-                let _ = self.drain_inbuf(now_ns, m2l);
+                // FIN and a final burst can arrive in the same read. Keep the connection
+                // until all complete packets have made it past the high-water mark.
+                if self.drain_inbuf(now_ns, m2l).is_ok() && self.is_full()
+                    && self.data.as_ref().is_some_and(|d| !d.inbuf.is_empty())
+                {
+                    return Pump::Full;
+                }
                 return Pump::Closed;
+            }
+            if n == 0 {
+                return Pump::Idle;
             }
         }
         if self.drain_inbuf(now_ns, m2l).is_err() {
@@ -800,6 +803,50 @@ mod tests {
         // and one that is late still is
         s.buffered_packet(&packet(2, ts.wrapping_sub(96_000), 0x1500_0000, &[0xff; 40]), now_ns, &m2l);
         assert_eq!(s.stats.late, 1);
+    }
+
+    #[test]
+    fn a_fin_with_the_last_aac_packets_respects_backpressure() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        let (_, aus) = ap_testsender::aac::split_adts(ap_testsender::aac::FIXTURE_ADTS).unwrap();
+        let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut s = Stream::buffered(ssrc_format(0x1600_0000), Some(KEY), 0, 1.0);
+        s.player.set_max_buffer_frames(5000);
+        s.data = Some(DataConn {
+            fd: -1, sock: OwnedFd::from(rx).into(), peer: Ipv4Addr::LOCALHOST, inbuf: Vec::new(), watched: true,
+        });
+        for (seq, au) in aus.iter().take(6).enumerate() {
+            tx.write_all(&encode_buffered_frame(&aac_packet(seq as u32, au)).unwrap()).unwrap();
+        }
+        drop(tx);
+        let m2l = |_c: u64, m: u64| Some(m);
+        assert_eq!(s.pump_data(0, &m2l), Pump::Full);
+        assert_eq!(s.stats.decoded, 4);
+        s.player.flush(Some(4096));
+        assert_eq!(s.pump_data(0, &m2l), Pump::Closed);
+        assert_eq!(s.stats.decoded, 6);
+    }
+
+    #[test]
+    fn a_damaged_format_change_preserves_the_queued_audio() {
+        let (_, aus) = ap_testsender::aac::split_adts(ap_testsender::aac::FIXTURE_ADTS).unwrap();
+        let mut s = Stream::buffered(ssrc_format(0x1600_0000), Some(KEY), 0, 1.0);
+        let m2l = |_c: u64, m: u64| Some(m);
+        for (seq, au) in aus.iter().take(4).enumerate() {
+            s.buffered_packet(&aac_packet(seq as u32, au), 0, &m2l);
+        }
+        let before = s.player.buffered_frames();
+        assert!(before > 0);
+        let mut damaged = aac_packet(4, &aus[4]);
+        damaged[8] = 0x17;
+        s.buffered_packet(&damaged, 0, &m2l);
+        assert_eq!(s.stats.decrypt_errors, 1);
+        assert_eq!(s.player.buffered_frames(), before);
+        assert_eq!(s.output_format(), (44100, 2));
+        s.buffered_packet(&aac_packet(4, &aus[4]), 0, &m2l);
+        assert_eq!(s.stats.decoded, 5);
     }
 
     #[test]

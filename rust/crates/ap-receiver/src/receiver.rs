@@ -5,9 +5,9 @@
 //! What it does follows shairport-sync in AirPlay 2 mode (rtsp.c, rtp.c, ap2_*.c; see the module docs of
 //! the `session` module and [`crate::stream`]):
 //!
-//! - `start`: the identity (storage key `identity`), the three TCP ports (RTSP, event, buffered data), the two
+//! - `start`: the identity (storage key `identity`), the TCP ports (RTSP, event, buffered data, remote control), the two
 //!   realtime UDP ports, PTP's 319 and 320, and the `_airplay._tcp` / `_raop._tcp` announcements on the RTSP port;
-//! - one principal session at a time (rtsp.c:357-430 `get_play_lock`): a SETUP with streams from another
+//! - one principal session at a time (rtsp.c:357-430 `get_play_lock`): a valid audio SETUP from another
 //!   connection ends the one playing;
 //! - the audio of the principal session goes to the host's music stream at the time the sender's PTP clock says.
 
@@ -59,6 +59,12 @@ pub(crate) const MAX_AWAITING_EVENTS: usize = 8;
 /// to the oldest session of its address waiting on that port.
 pub(crate) const EVENT_WAIT_US: u64 = 3_000_000;
 const HOUSEKEEPING_US: u64 = 1_000_000;
+/// Brief link interruptions can recover without making the sender pair again.
+const NET_GRACE_US: u64 = 5_000_000;
+/// Conservative fallback for a sender lost without TCP close, independent of link state.
+const INACTIVE_STREAM_US: u64 = 120_000_000;
+/// Retry only missing sockets, with a ceiling for persistent port conflicts.
+const PORT_RETRY_MAX_US: u64 = 30_000_000;
 /// hassmic's ANNOUNCE: five at once, then one every 10 s (PROTOCOL.md:1348).
 const ANNOUNCE_BURST: u32 = 5;
 const ANNOUNCE_REFILL_US: u64 = 10_000_000;
@@ -87,6 +93,8 @@ const MUSIC_RETRY_US: u64 = 3_000_000;
 /// A connection whose reply did not fit its socket is tried again this soon.
 const OUT_RETRY_US: u64 = 20_000;
 const UDP_DATAGRAMS_PER_EVENT: usize = 64;
+/// One reusable buffer for a complete UDP datagram, including a resend's four-byte wrapper.
+const UDP_PACKET_BYTES: usize = 65_535;
 const EVENT_RAW_MAX: usize = 128 * 1024;
 /// An event connection's bytes waiting to go out, at most (a sender that does not read loses it).
 const EVENT_OUT_MAX: usize = 64 * 1024;
@@ -265,7 +273,7 @@ impl Announcer {
                         *s = Some(want);
                     }
                 }
-                Err(HostError::Busy) => {
+                Err(HostError::Busy | HostError::Failed | HostError::Io(_)) => {
                     self.tokens = 0;
                     self.refill_at_us = now.saturating_add(ANNOUNCE_REFILL_US);
                     return;
@@ -318,6 +326,15 @@ impl DeviceVolume {
             told_us: None,
             told: VecDeque::new(),
         }
+    }
+
+    /// Drop work that belongs to the old mode or session. Keep rate limits and the
+    /// acknowledgements for changes we actually sent to the Echo.
+    fn cancel_pending(&mut self) {
+        self.want = None;
+        self.tell = None;
+        self.told.clear();
+        self.told_us = None;
     }
 
     /// The sender's volume, as a device volume, to be set.
@@ -435,6 +452,9 @@ pub struct Receiver {
     pub(crate) rc_port: Option<u16>,
     pub(crate) rt_data: Option<Udp>,
     pub(crate) rt_control: Option<Udp>,
+    rt_packet: Vec<u8>,
+    port_retry_us: Option<u64>,
+    port_retry_delay_us: u64,
     pub(crate) ptp_socks: Vec<PtpSock>,
     pub(crate) ptp: Option<PtpClock>,
     /// our address (hassmic's NET)
@@ -451,8 +471,10 @@ pub struct Receiver {
     /// the principal's group (TXT `gid`, `gcgl`)
     pub(crate) gid: Option<String>,
     pub(crate) gcgl: bool,
-    /// set up for HomeKit access control (POST /configure; status flag bit 10)
-    pub(crate) hk_access: bool,
+    /// Last known address and expiry while the link is down.
+    lost_net: Option<(Ipv4Addr, u64)>,
+    /// Packet count and start of uninterrupted inactivity. Cleared on an owner's RTSP request.
+    pub(crate) inactive_stream: Option<(u64, u64)>,
     pub(crate) stream: Option<Stream>,
     pub(crate) music: Option<Music>,
     pub(crate) music_retry_us: Option<u64>,
@@ -542,6 +564,9 @@ impl Receiver {
             rc_port: None,
             rt_data: None,
             rt_control: None,
+            rt_packet: vec![0; UDP_PACKET_BYTES],
+            port_retry_us: None,
+            port_retry_delay_us: HOUSEKEEPING_US,
             ptp_socks: Vec::new(),
             ptp: None,
             net_addr: None,
@@ -553,7 +578,8 @@ impl Receiver {
             principal_client: None,
             gid: None,
             gcgl: false,
-            hk_access: false,
+            lost_net: None,
+            inactive_stream: None,
             stream: None,
             music: None,
             music_retry_us: None,
@@ -682,32 +708,8 @@ impl Receiver {
         let now = h.now_us();
         let id = self.load_identity(h);
 
-        let listen = |h: &mut dyn Host, entry: u8, what: &str| match h.listen(entry) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                h.log(&format!("airplay: cannot listen ({what}, entry {entry}): {e:?}"));
-                None
-            }
-        };
-        self.rtsp_port = listen(h, self.cfg.rtsp_entry, "RTSP");
-        self.event_port = listen(h, self.cfg.event_entry, "event");
-        self.data_port = listen(h, self.cfg.data_entry, "audio data");
-        self.rc_port = self.cfg.rc_entry.and_then(|e| listen(h, e, "remote control"));
-        self.rt_data = self.open_udp(h, self.cfg.rt_data_udp, "realtime data");
-        self.rt_control = self.open_udp(h, self.cfg.rt_control_udp, "realtime control");
-        for port in [PTP_EVENT_PORT, PTP_GENERAL_PORT] {
-            match h.ptp_open(port) {
-                Ok(fd) => {
-                    if let Some(o) = owned(fd) {
-                        let sock = UdpSocket::from(o);
-                        let fd = sock.as_raw_fd();
-                        h.watch(fd);
-                        self.ptp_socks.push(PtpSock { port, sock, fd });
-                    }
-                }
-                Err(e) => h.log(&format!("airplay: no PTP port {port}: {e:?} (playback cannot be timed)")),
-            }
-        }
+        self.port_retry_delay_us = HOUSEKEEPING_US;
+        self.open_missing_ports(h);
         self.ptp = Some(PtpClock::new(clock_id_of(&id.device_id)));
         self.device = Some(DeviceInfo::new(
             &self.cfg.name,
@@ -729,9 +731,58 @@ impl Receiver {
         self.identity = Some(id);
         self.next_housekeeping_us = now.saturating_add(HOUSEKEEPING_US);
         self.next_ptp_tick_us = now.saturating_add(HOUSEKEEPING_US);
-        if self.rtsp_port.is_some() {
-            self.update_announcements();
-            self.announcer.run(h, now);
+        self.update_announcements();
+        self.announcer.run(h, now);
+    }
+
+    /// Both advertised stream types need to work when the receiver becomes visible.
+    pub(crate) fn ports_ready(&self) -> bool {
+        self.rtsp_port.is_some() && self.event_port.is_some() && self.data_port.is_some()
+            && (self.cfg.rc_entry.is_none() || self.rc_port.is_some())
+            && self.rt_data.is_some() && self.rt_control.is_some() && self.ptp_socks.len() == 2
+    }
+
+    fn open_missing_ports(&mut self, h: &mut dyn Host) {
+        let listen = |h: &mut dyn Host, entry: u8, what: &str| match h.listen(entry) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                h.log(&format!("airplay: cannot listen ({what}, entry {entry}): {e:?}"));
+                None
+            }
+        };
+        self.rtsp_port = self.rtsp_port.or_else(|| listen(h, self.cfg.rtsp_entry, "RTSP"));
+        self.event_port = self.event_port.or_else(|| listen(h, self.cfg.event_entry, "event"));
+        self.data_port = self.data_port.or_else(|| listen(h, self.cfg.data_entry, "audio data"));
+        if self.rc_port.is_none() {
+            self.rc_port = self.cfg.rc_entry.and_then(|e| listen(h, e, "remote control"));
+        }
+        if self.rt_data.is_none() {
+            self.rt_data = self.open_udp(h, self.cfg.rt_data_udp, "realtime data");
+        }
+        if self.rt_control.is_none() {
+            self.rt_control = self.open_udp(h, self.cfg.rt_control_udp, "realtime control");
+        }
+        for port in [PTP_EVENT_PORT, PTP_GENERAL_PORT] {
+            if self.ptp_socks.iter().any(|p| p.port == port) {
+                continue;
+            }
+            match h.ptp_open(port) {
+                Ok(fd) => {
+                    if let Some(o) = owned(fd) {
+                        let sock = UdpSocket::from(o);
+                        let fd = sock.as_raw_fd();
+                        h.watch(fd);
+                        self.ptp_socks.push(PtpSock { port, sock, fd });
+                    }
+                }
+                Err(e) => h.log(&format!("airplay: no PTP port {port}: {e:?} (playback cannot be timed)")),
+            }
+        }
+        if self.ports_ready() {
+            self.port_retry_us = None;
+        } else {
+            self.port_retry_us = Some(h.now_us().saturating_add(self.port_retry_delay_us));
+            self.port_retry_delay_us = (self.port_retry_delay_us * 2).min(PORT_RETRY_MAX_US);
         }
     }
 
@@ -767,7 +818,7 @@ impl Receiver {
             h.log(&format!("airplay: name \"{}\"", self.cfg.name));
             self.update_announcements();
             let now = h.now_us();
-        self.announcer.run(h, now);
+            self.announcer.run(h, now);
         }
         if old.latency_offset_ms != self.cfg.latency_offset_ms {
             let us = self.latency_us();
@@ -776,6 +827,7 @@ impl Receiver {
             }
         }
         if old.volume_mode != self.cfg.volume_mode {
+            self.dev_volume.cancel_pending();
             let g = self.gain();
             if let Some(s) = self.stream.as_mut() {
                 s.set_gain(g);
@@ -818,6 +870,15 @@ impl Receiver {
         h.withdraw(ANNOUNCE_AIRPLAY);
         h.withdraw(ANNOUNCE_RAOP);
         self.announcer = Announcer::new();
+        self.rtsp_port = None;
+        self.event_port = None;
+        self.data_port = None;
+        self.rc_port = None;
+        self.port_retry_us = None;
+        self.lost_net = None;
+        self.net_addr = None;
+        self.followed_clocks.clear();
+        self.ptp_followed = None;
         self.awaiting_events.clear();
         self.ptp = None;
         self.started = false;
@@ -911,7 +972,7 @@ impl Receiver {
         }
         let mut c = self.conns.remove(i);
         if self.conn_io(h, &mut c) {
-            let waiting = !c.out.is_empty();
+            let waiting = !c.out.is_empty() || c.may_resume();
             self.conns.insert(i.min(self.conns.len()), c);
             if waiting && self.out_retry_us.is_none() {
                 self.out_retry_us = Some(h.now_us().saturating_add(OUT_RETRY_US));
@@ -958,6 +1019,20 @@ impl Receiver {
         }
         let now = h.now_us();
         self.last_tick_us = now;
+        if self.port_retry_us.is_some_and(|at| now >= at) {
+            self.open_missing_ports(h);
+            if self.ports_ready() {
+                if let (Some(device), Some(port)) = (&mut self.device, self.rtsp_port) {
+                    device.port = port;
+                }
+                h.log("airplay: all listener and timing ports ready");
+                self.update_announcements();
+            }
+        }
+        if self.lost_net.is_some_and(|(_, until)| now >= until) {
+            self.lost_net = None;
+            self.end_network_sessions(h);
+        }
         let ptp_due = self.ptp.as_ref().and_then(|p| p.next_wakeup_ns()).is_some_and(|t| t / 1000 <= now);
         if now >= self.next_ptp_tick_us || ptp_due {
             if let Some(p) = self.ptp.as_mut() {
@@ -1035,6 +1110,31 @@ impl Receiver {
             self.next_housekeeping_us = now.saturating_add(HOUSEKEEPING_US);
             self.flush_stream_log(h);
             self.check_no_sound(h, now);
+            self.expire_inactive_stream(h, now);
+        }
+    }
+
+    /// An unreachable sender can leave an open TCP connection long after its audio stops.
+    /// Wait for the timing master to expire too. Explicit pauses, queued audio, media
+    /// packets and RTSP requests (including feedback) all prevent expiry.
+    fn expire_inactive_stream(&mut self, h: &mut dyn Host, now: u64) {
+        let Some(s) = self.stream.as_ref() else { return };
+        if self.user_paused || s.paused_by_sender || s.player.buffered_frames() > 0
+            || self.ptp.as_ref().and_then(|p| p.master()).is_some()
+        {
+            self.inactive_stream = None;
+            return;
+        }
+        let packets = s.stats.packets;
+        let Some((_, since)) = self.inactive_stream.filter(|(prev, _)| *prev == packets) else {
+            self.inactive_stream = Some((packets, now));
+            return;
+        };
+        if now.saturating_sub(since) >= INACTIVE_STREAM_US {
+            if let Some(i) = self.conns.iter().position(|c| Some(c.id) == self.principal) {
+                let c = self.conns.remove(i);
+                self.close_conn(h, c, "sender inactive");
+            }
         }
     }
 
@@ -1089,7 +1189,8 @@ impl Receiver {
 
     /// Replies still wait for their sockets: try again a little later (not at once: the peer is not reading).
     pub(crate) fn note_pending_out(&mut self, now: u64) {
-        let pending = self.conns.iter().any(|c| !c.out.is_empty()) || self.events.iter().any(|e| !e.out.is_empty());
+        let pending = self.conns.iter().any(|c| !c.out.is_empty() || c.may_resume())
+            || self.events.iter().any(|e| !e.out.is_empty());
         self.out_retry_us = pending.then(|| now.saturating_add(OUT_RETRY_US));
     }
 
@@ -1099,6 +1200,12 @@ impl Receiver {
             return None;
         }
         let mut t = self.next_housekeeping_us.min(self.next_ptp_tick_us);
+        if let Some(w) = self.port_retry_us {
+            t = t.min(w);
+        }
+        if let Some((_, w)) = self.lost_net {
+            t = t.min(w);
+        }
         if let Some(w) = self.ptp.as_ref().and_then(|p| p.next_wakeup_ns()) {
             t = t.min(w / 1000);
         }
@@ -1134,12 +1241,36 @@ impl Receiver {
     fn net_impl(&mut self, h: &mut dyn Host, addr: Ipv4Addr, mask: Ipv4Addr, up: bool) {
         let _ = mask;
         let new = if up && !addr.is_unspecified() { Some(addr) } else { None };
-        if new != self.net_addr {
-            self.net_addr = new;
-            match new {
-                Some(a) => h.log(&format!("airplay: address {a}")),
-                None => h.log("airplay: network down"),
+        if new == self.net_addr {
+            return;
+        }
+        let old = self.net_addr;
+        self.net_addr = new;
+        match new {
+            Some(a) => {
+                h.log(&format!("airplay: address {a}"));
+                let lost = self.lost_net.take();
+                if old.is_some_and(|b| b != a) || lost.is_some_and(|(b, until)| b != a || h.now_us() >= until) {
+                    self.end_network_sessions(h);
+                }
             }
+            None => {
+                h.log("airplay: network down");
+                self.lost_net = old.map(|a| (a, h.now_us().saturating_add(NET_GRACE_US)));
+            }
+        }
+    }
+
+    /// An old TCP session can no longer be used after an address change, even if no FIN came.
+    /// The broker keeps the wildcard listeners and announcements across network changes.
+    fn end_network_sessions(&mut self, h: &mut dyn Host) {
+        for c in std::mem::take(&mut self.conns) {
+            self.close_conn(h, c, "network changed");
+        }
+        self.followed_clocks.clear();
+        self.ptp_followed = None;
+        if let Some(p) = self.ptp.as_mut() {
+            *p = PtpClock::new(p.own_clock_id());
         }
     }
 
@@ -1161,6 +1292,9 @@ impl Receiver {
         self.dev_volume.sent = Some(p);
         self.dev_volume.want = Some(p);
         if self.cfg.volume_mode == VolumeMode::Device && self.principal.is_some() {
+            // A later SETUP or mode change must not replay the slider position this key superseded.
+            self.sender_volume = false;
+            self.airplay_volume = volume::percent_to_db(p);
             self.dev_volume.tell = Some(p);
             if self.dev_volume.tell_due_us().is_some_and(|t| t <= now) {
                 self.limited(h, |s, h| s.tell_volume(h, now));
@@ -1178,11 +1312,6 @@ impl Receiver {
         if self.cfg.volume_mode != VolumeMode::Device {
             return;
         }
-        let told = &mut self.dev_volume.told;
-        if told.len() >= 8 {
-            told.pop_front();
-        }
-        told.push_back((p, now));
         let f = f64::from(p.min(100)) / 100.0;
         let mut params = plist::Dictionary::new();
         params.insert("volume".into(), plist::Value::Real(f));
@@ -1191,7 +1320,13 @@ impl Receiver {
         d.insert("value".into(), plist::Value::String("dvlc".into()));
         d.insert("volume".into(), plist::Value::Real(f));
         d.insert("params".into(), plist::Value::Dictionary(params));
-        self.send_event_command(h, d);
+        if self.send_event_command(h, d) {
+            let told = &mut self.dev_volume.told;
+            if told.len() >= 8 {
+                told.pop_front();
+            }
+            told.push_back((p, now));
+        }
     }
 
     /// hassmic's MUSIC_CMD. shairport-sync has no way to these from AirPlay 2 here (its DACP remote needs the
@@ -1254,10 +1389,10 @@ impl Receiver {
     }
 
     /// `POST /command` with body `d` to the principal session's sender on its encrypted event connection; nothing
-    /// without one.
-    fn send_event_command(&mut self, h: &mut dyn Host, d: plist::Dictionary) {
-        let Some(owner) = self.principal else { return };
-        let Some(i) = self.events.iter().position(|e| e.owner == owner && e.cipher.is_some()) else { return };
+    /// without one. Returns whether the command was queued on a live connection.
+    fn send_event_command(&mut self, h: &mut dyn Host, d: plist::Dictionary) -> bool {
+        let Some(owner) = self.principal else { return false };
+        let Some(i) = self.events.iter().position(|e| e.owner == owner && e.cipher.is_some()) else { return false };
         self.event_cseq = self.event_cseq.wrapping_add(1).max(1);
         let body = to_bplist(&plist::Value::Dictionary(d));
         let mut msg = format!(
@@ -1276,12 +1411,13 @@ impl Receiver {
                 // a sender that does not read its event connection loses it before it holds much
                 write_pending(&mut e.sock, &mut e.out).is_err() || e.out.len() > EVENT_OUT_MAX
             }
-            None => false,
+            None => return false,
         };
         if broken {
             let e = self.events.remove(i);
             h.unwatch(e.fd);
         }
+        !broken
     }
 
     // ------------------------------------------------------------------------------------------------------ PTP
@@ -1375,8 +1511,7 @@ impl Receiver {
     pub(crate) fn current_device(&self) -> Option<DeviceInfo> {
         let mut d = self.device.clone()?;
         d.status_flags = info::DEFAULT_STATUS_FLAGS
-            | if self.principal.is_some() { info::STATUS_SESSION_ACTIVE } else { 0 }
-            | if self.hk_access { info::STATUS_HK_ACCESS_CONTROL } else { 0 };
+            | if self.principal.is_some() { info::STATUS_SESSION_ACTIVE } else { 0 };
         d.gid = self.gid.clone();
         d.group_contains_leader = self.gcgl;
         Some(d)
@@ -1384,6 +1519,9 @@ impl Receiver {
 
     /// Recompute the TXT records; what changed goes out from `tick` (hassmic's ANNOUNCE rate, coalesced).
     pub(crate) fn update_announcements(&mut self) {
+        if !self.ports_ready() {
+            return;
+        }
         let Some(d) = self.current_device() else { return };
         self.announcer.want = [
             Some((info::airplay_instance_name(&d), info::airplay_txt(&d))),
@@ -1407,18 +1545,19 @@ impl Receiver {
 
     /// A sender's volume (SET_PARAMETER `volume:`), applied as the volume mode says.
     pub(crate) fn apply_volume(&mut self, h: &mut dyn Host, db: f64) {
+        if self.cfg.volume_mode == VolumeMode::Device {
+            self.dev_volume.tell = None;
+            // A slider echo must not become the remembered volume for a later mode switch.
+            if self.dev_volume.take_told(volume::db_to_percent(db), h.now_us()) {
+                return;
+            }
+        }
         self.airplay_volume = db;
         self.sender_volume = true;
         match self.cfg.volume_mode {
             VolumeMode::Device => {
                 let now = h.now_us();
                 let p = volume::db_to_percent(db);
-                // the sender's own word replaces a change of the Echo's still to be told
-                self.dev_volume.tell = None;
-                if self.dev_volume.take_told(p, now) {
-                    // only what we told it, back: the device has that, or has moved on since; set nothing
-                    return;
-                }
                 self.dev_volume.set_want(p, now);
                 self.dev_volume.run(h, now);
             }
@@ -1507,8 +1646,7 @@ impl Receiver {
         self.gcgl = false;
         self.user_paused = false;
         self.sender_volume = false;
-        self.dev_volume.tell = None;
-        self.dev_volume.told.clear();
+        self.dev_volume.cancel_pending();
         if let Some(p) = self.ptp.as_mut() {
             let _ = p.set_peers(&[]);
         }
@@ -1550,6 +1688,7 @@ impl Receiver {
     pub(crate) fn start_stream(&mut self, h: &mut dyn Host, s: Stream) {
         self.stop_stream(h);
         self.user_paused = false;
+        self.music_start_failures = 0;
         self.stream = Some(s);
         self.update_output(h);
     }
@@ -1557,6 +1696,7 @@ impl Receiver {
     /// The principal's stream ends: its data connection closes; the output stays as it is (see `teardown_stream`,
     /// `end_stream`).
     fn stop_stream(&mut self, h: &mut dyn Host) {
+        self.inactive_stream = None;
         let Some(mut s) = self.stream.take() else { return };
         if let Some(d) = s.data.take() {
             h.unwatch(d.fd);
@@ -1882,6 +2022,11 @@ impl Receiver {
     /// MUSIC_POS: where the output is.
     pub fn music_pos(&mut self, _h: &mut dyn Host, frames: u64, at_us: u64, queued_us: u32) {
         let Some(m) = self.music.as_mut() else { return };
+        // A late notification from a previous output can arrive during a reopen.
+        // The speaker cannot have played more frames than the current output has produced.
+        if frames > m.frames {
+            return;
+        }
         m.pos_seen = true;
         m.last_pos_frames = frames;
         self.music_start_failures = 0;
@@ -1967,13 +2112,13 @@ impl Receiver {
     }
 
     fn rt_data_readable(&mut self, h: &mut dyn Host) {
-        let mut buf = vec![0u8; 2048];
+        let buf = &mut self.rt_packet;
         let mut resends = Vec::new();
         let deciphered = |s: &Stream| s.stats.packets.saturating_sub(s.stats.decrypt_errors);
         let deciphered_before = self.stream.as_ref().map_or(0, deciphered);
         for _ in 0..UDP_DATAGRAMS_PER_EVENT {
             let Some(u) = self.rt_data.as_ref() else { return };
-            match u.sock.recv_from(&mut buf) {
+            match u.sock.recv_from(buf) {
                 Ok((n, SocketAddr::V4(from))) => {
                     if Some(*from.ip()) != self.principal_client {
                         continue;
@@ -2024,11 +2169,11 @@ impl Receiver {
     }
 
     fn rt_control_readable(&mut self, h: &mut dyn Host) {
-        let mut buf = vec![0u8; 2048];
+        let buf = &mut self.rt_packet;
         let mut resumed = false;
         for _ in 0..UDP_DATAGRAMS_PER_EVENT {
             let Some(u) = self.rt_control.as_ref() else { return };
-            match u.sock.recv_from(&mut buf) {
+            match u.sock.recv_from(buf) {
                 Ok((n, SocketAddr::V4(from))) => {
                     if Some(*from.ip()) != self.principal_client {
                         continue;
@@ -2074,6 +2219,9 @@ impl Receiver {
             }
         }
         if resumed {
+            // A restart marker after rate 0 has the same meaning as a new rate 1.
+            // Regular sync packets and late audio cannot lift a local pause.
+            self.user_paused = false;
             h.log("airplay: the sender's realtime stream starts again: playing");
             self.update_output(h);
         }

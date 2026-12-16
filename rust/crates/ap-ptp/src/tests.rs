@@ -514,3 +514,21 @@ fn malformed_and_hostile_input() {
     c.on_packet(320, ip, &fu, S);
     assert_eq!(c.stats().unusable, before);
 }
+
+#[test]
+fn a_named_peer_cannot_supply_an_expired_clock_forever() {
+    let mut c = PtpClock::new(OWN);
+    let start = 100 * S;
+    let mut dev = Dev::new([10, 0, 0, 2], 0xBB, 0xBB, start, 10 * S, 0.0);
+    c.set_peers(&[dev.ip]);
+    drive(&mut c, &mut dev, start, 5, 99, &mut Rng(1), &|_| 100_000);
+    let instant = start + 5 * S;
+    let anchor = c.local_to_master(instant).unwrap();
+    c.on_tick(instant + 60 * S);
+    assert!(c.master_to_local_for(dev.gm, anchor).is_some(), "a short gap is bridged");
+    c.on_tick(instant + 1200 * S);
+    assert!(c.master().is_none());
+    assert!(c.master_to_local_for(dev.gm, anchor).is_none(), "a stale anchor still plays");
+    drive(&mut c, &mut dev, instant + 1201 * S, 5, 99, &mut Rng(2), &|_| 100_000);
+    assert!(c.master().is_some());
+}

@@ -846,7 +846,11 @@ impl PtpClock {
                 return Some((est, self.path_for(ip)));
             }
         }
-        if let Some(p) = self.peers.iter().filter(|p| p.est_gm == gm && p.est.ready()).max_by_key(|p| p.est.points()) {
+        // A named peer may remain in the table for the whole session. Give its
+        // last observation the same lifetime as a retired timeline, even then.
+        let usable = |p: &&Peer| p.est_gm == gm && p.est.ready()
+            && p.last_sample.is_some_and(|t| self.now.saturating_sub(t) <= RETIRED_KEEP_NS);
+        if let Some(p) = self.peers.iter().filter(usable).max_by_key(|p| p.est.points()) {
             return Some((&p.est, 0.0));
         }
         self.retired.iter().rev().find(|r| r.gm == gm && r.est.ready()).map(|r| (&r.est, 0.0))

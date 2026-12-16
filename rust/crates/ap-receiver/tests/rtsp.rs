@@ -28,6 +28,9 @@ struct Mock {
     withdrawn: Vec<u8>,
     /// port asked for -> (fd handed out, its local port)
     ptp: Vec<(u16, RawFd, u16)>,
+    busy_ptp_port: Option<u16>,
+    busy_listener: Option<u8>,
+    busy_udp: Option<u8>,
     ptp_sent: Vec<(u16, Ipv4Addr, u16, Vec<u8>)>,
     /// entry -> (fd, port, handle)
     udp: Vec<(u8, RawFd, u16, u32)>,
@@ -77,6 +80,7 @@ impl Host for Mock {
         self.traces.push(line.to_string());
     }
     fn listen(&mut self, entry: u8) -> HostResult<u16> {
+        if self.busy_listener == Some(entry) { return Err(HostError::Busy); }
         Ok(LISTEN_BASE + u16::from(entry))
     }
     fn announce(&mut self, entry: u8, name: &str, txt: &[String]) -> HostResult<()> {
@@ -87,6 +91,7 @@ impl Host for Mock {
         self.withdrawn.push(entry);
     }
     fn ptp_open(&mut self, port: u16) -> HostResult<RawFd> {
+        if self.busy_ptp_port == Some(port) { return Err(HostError::Busy); }
         let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| HostError::Failed)?;
         s.set_nonblocking(true).map_err(|_| HostError::Failed)?;
         let local = s.local_addr().map_err(|_| HostError::Failed)?.port();
@@ -99,6 +104,7 @@ impl Host for Mock {
         Ok(())
     }
     fn udp_open(&mut self, entry: u8) -> HostResult<UdpSock> {
+        if self.busy_udp == Some(entry) { return Err(HostError::Busy); }
         let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| HostError::Failed)?;
         s.set_nonblocking(true).map_err(|_| HostError::Failed)?;
         let port = s.local_addr().map_err(|_| HostError::Failed)?.port();
@@ -2504,4 +2510,350 @@ fn a_tell_waiting_when_the_mode_changes_is_not_sent() {
     rig.rx.config(&mut rig.h, cfg2);
     rig.advance(500_000);
     assert!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 20).is_none(), "told in Software mode");
+}
+
+#[test]
+fn queued_volume_ends_with_the_session() {
+    let (mut rig, mut c, ..) = device_session();
+    set_db(&mut c, &mut rig, -24.0);
+    set_db(&mut c, &mut rig, 0.0);
+    assert_eq!(rig.h.volumes, [20]);
+    assert_eq!(c.plist_request(&mut rig, "TEARDOWN", "rtsp://x/1", &dict(vec![])).status, 200);
+    rig.advance(4_000_000);
+    assert_eq!(rig.h.volumes, [20], "a departed sender changed the Echo");
+}
+
+#[test]
+fn queued_volume_ends_when_echo_volume_is_disabled() {
+    for mode in [VolumeMode::Ignore, VolumeMode::Software] {
+        let (mut rig, mut c, ..) = device_session();
+        set_db(&mut c, &mut rig, -24.0);
+        set_db(&mut c, &mut rig, 0.0);
+        rig.rx.config(&mut rig.h, cfg(mode));
+        rig.advance(4_000_000);
+        assert_eq!(rig.h.volumes, [20], "{mode:?}");
+    }
+}
+
+#[test]
+fn replacing_the_stream_respects_the_last_local_volume() {
+    let (mut rig, mut c, ..) = device_session();
+    set_db(&mut c, &mut rig, -3.0);
+    rig.rx.volume(&mut rig.h, 90);
+    rig.rx.volume(&mut rig.h, 15);
+    rig.advance(5_000_000);
+    c.setup_stream(&mut rig, buffered_stream());
+    rig.advance(5_000_000);
+    assert_eq!(rig.h.volumes, [90], "a new stream must not replay the old slider value");
+    set_db(&mut c, &mut rig, -6.0);
+    assert_eq!(rig.h.volumes, [90, 80]);
+}
+
+fn stream_request(c: &mut Client, rig: &mut Rig, streams: Vec<Value>) -> u16 {
+    c.plist_request(rig, "SETUP", "rtsp://x/1", &dict(vec![("streams", Value::Array(streams))])).status
+}
+
+#[test]
+fn an_unplayable_setup_leaves_the_current_sender_playing() {
+    let (mut rig, mut a, ..) = device_session();
+    let mut b = rig.client_at(Ipv4Addr::new(192, 168, 1, 25));
+    b.pair(&mut rig);
+    b.setup_session(&mut rig, "second");
+    set_db(&mut b, &mut rig, 0.0);
+    for streams in [
+        vec![],
+        vec![dict(vec![("type", uint(103))])],
+        vec![dict(vec![("type", uint(96)), ("shk", Value::Data(vec![0; 16]))])],
+        vec![dict(vec![("type", uint(96)), ("ct", uint(8)), ("shk", Value::Data(vec![0; 32]))])],
+        vec![dict(vec![("type", uint(96)), ("sr", uint(96000)), ("shk", Value::Data(vec![0; 32]))])],
+        vec![dict(vec![("type", uint(103)), ("audioFormat", uint(1 << 39)), ("shk", Value::Data(vec![0; 32]))])],
+    ] {
+        let status = stream_request(&mut b, &mut rig, streams);
+        assert_eq!(rig.h.music_closes, 0, "the first sender was evicted, status {status}");
+        assert!((400..500).contains(&status), "{status}");
+        assert!(rig.h.volumes.is_empty());
+    }
+    // An auxiliary stream on a PTP connection is also no reason to evict the owner.
+    stream_request(&mut b, &mut rig, vec![dict(vec![("type", uint(130))])]);
+    assert_eq!(rig.h.music_closes, 0);
+    assert_eq!(a.request(&mut rig, "FLUSH", "rtsp://x/1", &[], &[]).status, 200);
+    // A subsequent valid retry can take over.
+    b.setup_stream(&mut rig, buffered_stream());
+    assert_eq!(rig.h.music_closes, 1);
+    assert_eq!(rig.h.volumes, [100]);
+}
+
+#[test]
+fn missing_stream_key_fails_before_the_output_opens() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    for kind in [96, 103] {
+        let status = stream_request(&mut c, &mut rig, vec![dict(vec![("type", uint(kind))])]);
+        assert!((400..500).contains(&status), "type {kind} returned {status}");
+        assert!(!rig.rx.session_active());
+        assert!(rig.h.music_opens.is_empty());
+    }
+}
+
+#[test]
+fn missing_ports_recover_without_duplicate_sockets_or_early_announcements() {
+    let mut h = Mock { busy_ptp_port: Some(319), busy_listener: Some(1), busy_udp: Some(0), ..Mock::default() };
+    let mut rx = Receiver::new(cfg(VolumeMode::Ignore));
+    rx.start(&mut h);
+    assert!(h.announces.is_empty(), "a sender cannot set up yet");
+    h.busy_listener = None;
+    h.busy_udp = None;
+    h.skew_us.set(5_000_000);
+    rx.tick(&mut h);
+    assert_eq!(h.udp.len(), 2);
+    assert_eq!(h.ptp.len(), 1);
+    assert!(h.announces.is_empty(), "PTP still unavailable");
+    h.busy_ptp_port = None;
+    h.skew_us.set(40_000_000);
+    rx.tick(&mut h);
+    assert_eq!(h.announces.len(), 2);
+    assert_eq!(h.ptp.len(), 2);
+    assert_eq!(h.udp.len(), 2);
+    assert_eq!(h.watched.len(), 4);
+    rx.stop(&mut h);
+    assert!(h.watched.is_empty());
+}
+
+#[test]
+fn missing_ptp_refuses_cached_route_until_ready() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.rx.stop(&mut rig.h);
+    rig.h.busy_ptp_port = Some(320);
+    rig.rx.start(&mut rig.h);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    let ptp = dict(vec![("timingProtocol", Value::String("PTP".into()))]);
+    assert_eq!(c.plist_request(&mut rig, "SETUP", "rtsp://x/1", &ptp).status, 503);
+    rig.h.busy_ptp_port = None;
+    rig.advance(10_000_000);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    assert!(rig.rx.session_active());
+}
+
+#[test]
+fn realtime_restart_marker_resumes_after_acknowledged_button_pause() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    let (_, _, fd, port, sender, _) = realtime_rig(&mut rig, &mut c);
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Pause);
+    rate(&mut c, &mut rig, 0);
+    assert_eq!(state(&rig), Some(MusicState::Paused));
+    sender.send_to(&sync_packet(true), (Ipv4Addr::LOCALHOST, port)).unwrap();
+    for _ in 0..100 {
+        rig.pump(fd);
+        if state(&rig) == Some(MusicState::Playing) { break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(state(&rig), Some(MusicState::Playing));
+    assert_eq!(rig.h.music_opens.len(), 2);
+}
+
+#[test]
+fn realtime_alac_larger_than_2k_and_its_resend_decode() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    let key = [7; 32];
+    let st = dict(vec![
+        ("type", uint(96)), ("ct", uint(2)), ("audioFormat", uint(1 << 21)),
+        ("spf", uint(352)), ("shk", Value::Data(key.to_vec())),
+    ]);
+    c.setup_stream(&mut rig, st);
+    // ALAC CPE, uncompressed, 352 stereo 24-bit frames of silence, END.
+    let mut au = vec![0; (23 + 352 * 2 * 24 + 3usize).div_ceil(8)];
+    au[0] = 0x20;
+    au[2] = 2;
+    let end = au.len() - 2;
+    au[end] = 1;
+    au[end + 1] = 0xc0;
+    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    for entry in 0..=1 {
+        let (fd, port) = rig.fd_of_udp(entry);
+        let mut pkt = if entry == 1 { vec![0x80, 0xD6, 0, 1] } else { vec![] };
+        pkt.extend_from_slice(&sealed_rtp(&key, u16::from(entry), u32::from(entry) * 352, &au));
+        assert!(pkt.len() > 2048);
+        sender.send_to(&pkt, (Ipv4Addr::LOCALHOST, port)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        rig.pump(fd);
+    }
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Stop);
+    assert!(rig.h.logs.iter().any(|l| l.contains("2 packets, 2 decoded")), "{:?}", rig.h.logs);
+}
+
+#[test]
+fn pipelined_info_finishes_without_more_input() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    let mut requests = Vec::new();
+    for _ in 0..80 {
+        requests.extend(c.request_bytes("GET", "/info", &[], &[]));
+    }
+    c.send_bytes(&requests);
+    // A single readable event can leave over 64 KiB of replies. The sender consumes the
+    // replies without making a single additional request.
+    std::thread::sleep(Duration::from_millis(20));
+    rig.pump(c.server_fd);
+    let mut answered = 0;
+    for _ in 0..100 {
+        rig.advance(30_000);
+        assert!(c.read_some().is_some());
+        while let Some((r, n)) = parse_response(&c.plain).unwrap() {
+            c.plain.drain(..n);
+            answered += 1;
+            assert_eq!(r.header("CSeq"), Some(answered.to_string().as_str()));
+        }
+        if answered == 80 { break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(answered, 80);
+    assert!(rig.h.watched.contains(&c.server_fd));
+}
+
+#[test]
+fn a_new_session_has_its_own_speaker_start_retries() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    for session in 0..2 {
+        let mut c = rig.client();
+        c.pair(&mut rig);
+        c.setup_session(&mut rig, "g");
+        c.setup_stream(&mut rig, buffered_stream());
+        for _ in 0..2 {
+            let fd = rig.h.music_fd.unwrap();
+            rig.h.music = None;
+            rig.rx.music_writable(&mut rig.h, fd);
+            rig.advance(3_100_000);
+            assert!(rig.h.music_fd.is_some(), "failed to retry in session {session}");
+        }
+        rig.rx.music_cmd(&mut rig.h, MusicCmd::Stop);
+    }
+}
+
+#[test]
+fn no_false_claim_of_home_access_control() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    let configure = dict(vec![("ConfigurationDictionary", dict(vec![("Enable_HK_Access_Control", Value::Boolean(true))]))]);
+    let r = c.plist_request(&mut rig, "POST", "/configure", &configure);
+    let info = c.request(&mut rig, "GET", "/info", &[], &[]);
+    let info = plist::from_bytes::<Value>(&info.body).unwrap();
+    assert_eq!(get_u64(&info, "statusFlags").unwrap() & (1 << 10), 0);
+    assert_eq!(r.status, 501);
+}
+
+#[test]
+fn a_changed_echo_address_releases_the_old_session() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    let mask = Ipv4Addr::new(255, 255, 255, 0);
+    let first = Ipv4Addr::new(192, 168, 1, 10);
+    rig.rx.net(&mut rig.h, first, mask, true);
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    rig.rx.net(&mut rig.h, first, mask, true);
+    assert!(rig.rx.session_active());
+    rig.rx.net(&mut rig.h, Ipv4Addr::UNSPECIFIED, mask, false);
+    rig.advance(1_000_000);
+    rig.rx.net(&mut rig.h, first, mask, true);
+    assert!(rig.rx.session_active(), "a short interruption should be recoverable");
+    rig.rx.net(&mut rig.h, Ipv4Addr::new(192, 168, 1, 20), mask, true);
+    assert!(!rig.rx.session_active());
+    assert_eq!(rig.h.music_closes, 1);
+    assert!(c.closed(&mut rig));
+    let mut next = rig.client();
+    next.pair(&mut rig);
+    next.setup_session(&mut rig, "next");
+    next.setup_stream(&mut rig, buffered_stream());
+    rig.rx.net(&mut rig.h, Ipv4Addr::UNSPECIFIED, mask, false);
+    rig.advance(20_000_000);
+    assert!(!rig.rx.session_active());
+    assert_eq!(rig.h.music_closes, 2);
+}
+
+#[test]
+fn a_volume_never_sent_to_the_phone_is_not_an_echo() {
+    let mut rig = Rig::new(VolumeMode::Device);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    c.pair(&mut rig);
+    c.setup_session(&mut rig, "g");
+    c.setup_stream(&mut rig, buffered_stream());
+    // No event channel was connected. A slider change to a recent value is genuine.
+    rig.rx.volume(&mut rig.h, 40);
+    rig.rx.volume(&mut rig.h, 30);
+    set_db(&mut c, &mut rig, ap_receiver::volume::percent_to_db(40));
+    rig.advance(1_000_000);
+    assert_eq!(rig.h.volumes, [40]);
+}
+
+#[test]
+fn a_delayed_slider_echo_is_not_replayed_after_a_mode_change() {
+    let (mut rig, mut c, mut ev, mut cipher, mut raw, mut plain) = device_session();
+    rig.rx.volume(&mut rig.h, 70);
+    assert_eq!(event_next(&mut ev, &mut cipher, &mut raw, &mut plain, 100).as_ref().and_then(dvlc), Some(0.7));
+    rig.rx.volume(&mut rig.h, 20);
+    set_db(&mut c, &mut rig, ap_receiver::volume::percent_to_db(70));
+    rig.rx.config(&mut rig.h, cfg(VolumeMode::Ignore));
+    rig.rx.config(&mut rig.h, cfg(VolumeMode::Device));
+    rig.advance(1_000_000);
+    assert!(rig.h.volumes.is_empty(), "{:?}", rig.h.volumes);
+}
+
+#[test]
+fn a_stale_position_does_not_disable_output_start_recovery() {
+    let (mut rig, _c, ..) = device_session();
+    let fd = rig.h.music_fd.unwrap();
+    let now = rig.h.now_us();
+    // The new socket has had no writes yet. These frames belong to an earlier output.
+    rig.rx.music_pos(&mut rig.h, 88_200, now, 0);
+    rig.h.music = None;
+    rig.rx.music_writable(&mut rig.h, fd);
+    rig.advance(3_100_000);
+    assert!(rig.h.music_fd.is_some());
+}
+
+// A peer can leave Wi-Fi without a FIN while the Echo stays online. Activity on the
+// principal channel and long explicit pauses must both keep that session alive.
+#[test]
+fn an_abandoned_stream_releases_the_speaker_but_pauses_and_feedback_survive() {
+    let mut rig = Rig::new(VolumeMode::Ignore);
+    rig.freeze_clock();
+    let mut c = rig.client();
+    let (_, _, _, _, _sender, _) = realtime_rig(&mut rig, &mut c);
+    let seconds = |r: &mut Rig, n: usize| {
+        for _ in 0..n {
+            r.advance(1_000_000);
+        }
+    };
+    for _ in 0..3 {
+        seconds(&mut rig, 90);
+        assert!(rig.rx.session_active());
+        assert_eq!(c.request(&mut rig, "POST", "/feedback", &[], &[]).status, 200);
+    }
+    rate(&mut c, &mut rig, 0);
+    seconds(&mut rig, 300);
+    assert!(rig.rx.session_active(), "explicit sender pause");
+    rate(&mut c, &mut rig, 1);
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Pause);
+    seconds(&mut rig, 300);
+    assert!(rig.rx.session_active(), "local pause");
+    rig.rx.music_cmd(&mut rig.h, MusicCmd::Resume);
+    let closes = rig.h.music_closes;
+    seconds(&mut rig, 110);
+    assert!(rig.rx.session_active(), "transient loss");
+    seconds(&mut rig, 15);
+    assert!(!rig.rx.session_active(), "no RTSP, packets, queued PCM or PTP master for two minutes");
+    assert_eq!(rig.h.music_closes, closes + 1);
+    assert!(c.closed(&mut rig));
 }

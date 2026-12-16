@@ -74,7 +74,11 @@ Echos and install it again (removing it deletes its storage).
 4 TCP ports (`net.listen`: RTSP, events, buffered audio, remote control), 2 UDP ports (`net.udp`: realtime audio and
 its control channel), `_airplay._tcp` and `_raop._tcp` announced by the Echo's mDNS responder, PTP's UDP ports
 319/320 (`net.ptp`), the music stream (`audio.music`), the Echo's volume (`audio.volume`) and 16 kB of storage for
-its identity and pairings.
+its device identity and host fingerprint.
+
+The speaker appears in the AirPlay menu once all configured ports are ready. If another service holds a port,
+the receiver retries that port after 1, 2, 4, 8 and 16 seconds, then every 30 seconds. Check the log for the
+port number if the speaker stays hidden.
 
 ## Try it on a Raspberry Pi or PC
 
@@ -161,6 +165,8 @@ The design and the reasoning behind it are in [docs/DESIGN.md](docs/DESIGN.md).
 - **Sync on an Echo is not measured, and HomePods are untested** (see [Status](#status)). On an Echo the receiver
   keeps time using hassmic's MUSIC_POS reports, which are noisy (about +-8 ms); the player fits a line over 60 s of
   them, but how close this gets to other speakers is only known from the Pi.
+- **Access control.** Use a trusted network. The receiver supports encrypted AirPlay sessions but does not
+  keep a list of Apple Home members. It declines requests to enable Home access control.
 - **Echo volume** follows the sender within hassmic's limits (20 changes a minute): a drag moves the Echo every half
   second and its last value lands within about half a second; after much dragging in one minute only where it ends
   is set. Changes made on the Echo are sent to the sender as a volume command, which senders may or may not show.

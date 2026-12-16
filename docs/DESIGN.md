@@ -220,6 +220,14 @@ Revisions after review (2026-12):
   stream SETUP that has a `seed` (`dataPort`, given once a session, as rtsp.c:3006-3063; the connection is held
   open and never read, as shairport-sync holds its). An event connection goes to the oldest session of its address
   still waiting on that port (3 s); one session has one, and the principal's is never the one evicted.
+- **Readiness and takeover.** Announce only after the configured TCP listeners, both realtime sockets and
+  both PTP sockets open. Retry missing ports with exponential backoff capped at 30 s. A PTP SETUP on a cached
+  route receives 503 while a port is missing. Check the stream key, format, ports and realtime decoder before
+  transferring playback. An auxiliary control stream leaves ownership alone.
+- **Lost connections.** A new local address ends the old sessions and discards their clock estimates. A link
+  outage has a 5 s grace period if the same address returns. Without a TCP close, release an unpaused stream
+  after 120 s without a request from its owner, audio packets, buffered frames or a selected PTP master.
+  Clock holdover can extend that interval. A pause on either side suspends this check.
 - **The output (hassmic's music stream).** Opened at the stream SETUP, PLAYING, silence until the anchor. A next
   stream of the same rate and channels goes on in the open output (MUSIC_POS frames offset by what was written
   before); after a TEARDOWN of the streams while it plays the output stays open 5 s writing silence for that.
@@ -232,8 +240,9 @@ Revisions after review (2026-12):
   skip and pause cost an open, and the eleventh in a minute left the speaker silent until the minute was over. The
   receiver counts its own opens: past the grace the output still goes on (silence) while fewer than three are left,
   and says PAUSED once one is free again; LIMIT is retried when the oldest open is a minute old. An output that ends
-  before its first MUSIC_POS (hassmic could not open the speaker) is opened again, twice at most in a row. The
-  sender's play (rate 0 to 1, a new stream) lifts hassmic's pause. When another source takes the speaker (EPIPE
+  before its first MUSIC_POS gets up to two retries per stream. Ignore a position beyond the frames produced
+  by the current output. A new stream, rate 0 to 1 or a marked realtime restart after rate 0 lifts hassmic's
+  pause. When another source takes the speaker (EPIPE
   after the output played) the receiver says PAUSED, asks the sender to pause and does not take it back until the
   sender or hassmic plays again. The standalone host now drops what is written while not PLAYING, as hassmic does.
 - **Realtime streams after rate 0.** shairport-sync never stops a realtime stream on rate 0 (it only resets the
@@ -251,9 +260,13 @@ Revisions after review (2026-12):
   SETRATEANCHORTIME's 64-bit fields are read bit for bit (`plist_util::dict_get_u64_bits`). The anchor moves to a
   new grandmaster's timeline while both lines are known (`receiver::rebase_anchor_clock`); a timeline followed
   before is never mapped through another grandmaster's line. The late-packet check uses the player's anchor, which
-  is rebased as it plays.
+  is rebased as it plays. Even a peer still named by the sender loses its timeline mapping after 10 minutes
+  without a sample.
 - **Volume.** A volume set on the Echo (VOLUME that is not our own set coming back) stands until the sender sets a
   new one; switching the setting to "Echo volume" applies the sender's volume only while a sender plays and set one.
+  Ending a session or changing volume mode cancels pending volume commands. A replacement stream in the
+  same session preserves a newer local adjustment. Only commands queued on the event channel can count as
+  slider echoes.
 - **Bounds.** Binary plists are refused if they would grow past 2 MiB once parsed (shared objects are copied for
   each reference). RTSP connections hold at most 64 KiB before they are encrypted, 256 KiB of replies (past 64 KiB
   of replies the connection is not read: back-pressure), and all of them together at most 6 MiB (past it the one
